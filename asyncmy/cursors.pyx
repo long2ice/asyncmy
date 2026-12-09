@@ -45,10 +45,32 @@ cdef object _escape_string = converters.escape_string
 #: You can use it to load large dataset.
 RE_INSERT_VALUES = re.compile(
     r"\s*((?:INSERT|REPLACE)\b.+\bVALUES?\s*)"
-    + r"(\(\s*(?:%s|%\(.+\)s)\s*(?:,\s*(?:%s|%\(.+\)s)\s*)*\))"
+    + r"(\(\s*(?:%s|%\([^)]+\)s)\s*(?:,\s*(?:%s|%\([^)]+\)s)\s*)*\))"
     + r"(\s*(?:(?:AS|ON DUPLICATE).*)?);?\s*\Z",
     re.IGNORECASE | re.DOTALL,
 )
+_RE_SAFE_PROC_VAR = re.compile(r"\A[A-Za-z0-9_$.]+\Z")
+_RE_QUOTED_PROC = re.compile(r"\A`(?:[^`]|``)+`(?:\.`(?:[^`]|``)+`)*\Z")
+
+
+cdef tuple _format_callproc_names(object procname, Py_ssize_t nargs):
+    if not isinstance(procname, str) or not procname or "\x00" in procname:
+        raise errors.ProgrammingError("Invalid stored procedure name")
+    cdef str pname = <str> procname
+    cdef str call_name, escaped_var
+    if _RE_QUOTED_PROC.match(pname):
+        call_name = pname
+    else:
+        parts = pname.split(".")
+        if any(not part for part in parts):
+            raise errors.ProgrammingError("Invalid stored procedure name")
+        call_name = ".".join("`%s`" % part.replace("`", "``") for part in parts)
+    if _RE_SAFE_PROC_VAR.match(pname):
+        var_names = ["@_%s_%d" % (pname, i) for i in range(nargs)]
+    else:
+        escaped_var = pname.replace("`", "``")
+        var_names = ["@`_%s_%d`" % (escaped_var, i) for i in range(nargs)]
+    return call_name, var_names
 logger = logging.getLogger(__package__)
 if typing.TYPE_CHECKING:
     from asyncmy.connection import Connection
@@ -253,7 +275,9 @@ cdef class Cursor:
             fast_esc = (
                 isinstance(conn, _ConnectionState)
                 and (<_ConnectionState> conn)._default_encoders
+                and conn._encoders == _DEFAULT_ENCODERS
                 and not ((<_ConnectionState> conn).server_status & SERVER_STATUS_NO_BACKSLASH_ESCAPES)
+                and (<_ConnectionState> conn)._encoding not in ("sjis", "ujis")
             )
             if fast_esc:
                 for i in range(n):
@@ -479,7 +503,7 @@ cdef class Cursor:
             q_prefix: str = m.group(1) % ()
             q_values = m.group(2).rstrip()
             q_postfix = m.group(3) or ""
-            if q_values[0] != "(" and q_values[-1] == ")":
+            if q_values[0] != "(" or q_values[-1] != ")":
                 raise errors.ProgrammingError("Query values error")
             return await self._do_execute_many(
                 q_prefix,
@@ -538,7 +562,7 @@ cdef class Cursor:
         for arg in args:
             v = values % escape(arg, conn)
             if isinstance(v, str):
-                v = v.encode(encoding, "surrogateescape")
+                v = v.encode(encoding)
             encoded_values.append(v)
 
         if not encoded_values:
@@ -617,18 +641,18 @@ cdef class Cursor:
         return result
 
     async def _callproc(self, conn, procname, args):
+        call_name, var_names = _format_callproc_names(procname, len(args))
         if args:
-            fmt = f"@_{procname}_%d=%s"
             await self._query(
                 "SET %s"
-                % ",".join(fmt % (index, conn.escape(arg)) for index, arg in enumerate(args))
+                % ",".join(
+                    "%s=%s" % (var_name, conn.escape(arg))
+                    for var_name, arg in zip(var_names, args)
+                )
             )
             await self.nextset()
 
-        q = "CALL %s(%s)" % (
-            procname,
-            ",".join(["@_%s_%d" % (procname, i) for i in range(len(args))]),
-        )
+        q = "CALL %s(%s)" % (call_name, ",".join(var_names))
         await self._query(q)
         self._executed = q
         return args

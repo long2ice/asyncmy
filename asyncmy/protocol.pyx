@@ -41,6 +41,7 @@ cdef extern from "Python.h":
     void PyErr_Clear()
     const char* PyUnicode_AsUTF8AndSize(object unicode, Py_ssize_t *size)
     bint PyUnicode_IS_ASCII(object unicode)
+    const Py_ssize_t PY_SSIZE_T_MAX
 
 cdef extern from *:
     """
@@ -61,6 +62,7 @@ cdef object _convert_date = converters.convert_date
 cdef object _convert_timedelta = converters.convert_timedelta
 cdef object _convert_time = converters.convert_time
 cdef object _escape_float = converters.escape_float
+cdef object _decimal2literal = converters.decimal2literal
 
 # Length-coded integer markers
 # NULL_COLUMN = 251, UNSIGNED_CHAR_COLUMN = 251, UNSIGNED_SHORT_COLUMN = 252,
@@ -264,32 +266,37 @@ cdef _TextColSpec* _compile_text_cols(
         cols = <_TextColSpec *> malloc(n * sizeof(_TextColSpec))
         if cols == NULL:
             raise MemoryError()
-    for i in range(n):
-        conv = <tuple> PyTuple_GET_ITEM(converters, i)
-        code = <int> conv[0]
-        enc = conv[1]
-        fn = conv[2]
-        cols[i].encoding = <PyObject *> enc if enc is not None else NULL
-        cols[i].converter = <PyObject *> fn if fn is not None else NULL
-        if code == 0 and fn is not None:
-            if fn is int:
-                cols[i].kind = TC_INT
-            elif fn is float:
-                cols[i].kind = TC_FLOAT
-            elif fn is _convert_datetime:
-                cols[i].kind = TC_DATETIME
-            elif fn is _convert_date:
-                cols[i].kind = TC_DATE
-            elif fn is _convert_timedelta:
-                cols[i].kind = TC_TIMEDELTA
-            elif fn is _convert_time:
-                cols[i].kind = TC_TIME
+    try:
+        for i in range(n):
+            conv = <tuple> PyTuple_GET_ITEM(converters, i)
+            code = <int> conv[0]
+            enc = conv[1]
+            fn = conv[2]
+            cols[i].encoding = <PyObject *> enc if enc is not None else NULL
+            cols[i].converter = <PyObject *> fn if fn is not None else NULL
+            if code == 0 and fn is not None:
+                if fn is int:
+                    cols[i].kind = TC_INT
+                elif fn is float:
+                    cols[i].kind = TC_FLOAT
+                elif fn is _convert_datetime:
+                    cols[i].kind = TC_DATETIME
+                elif fn is _convert_date:
+                    cols[i].kind = TC_DATE
+                elif fn is _convert_timedelta:
+                    cols[i].kind = TC_TIMEDELTA
+                elif fn is _convert_time:
+                    cols[i].kind = TC_TIME
+                else:
+                    cols[i].kind = TC_BYTES
+            elif code == 2 and fn is Decimal:
+                cols[i].kind = TC_DECIMAL
             else:
-                cols[i].kind = TC_BYTES
-        elif code == 2 and fn is Decimal:
-            cols[i].kind = TC_DECIMAL
-        else:
-            cols[i].kind = code
+                cols[i].kind = code
+    except BaseException:
+        if cols != stack_buf:
+            free(cols)
+        raise
     return cols
 
 
@@ -304,15 +311,20 @@ cdef _BinColSpec* _compile_bin_cols(
         cols = <_BinColSpec *> malloc(n * sizeof(_BinColSpec))
         if cols == NULL:
             raise MemoryError()
-    for i in range(n):
-        spec = <tuple> PyTuple_GET_ITEM(colspecs, i)
-        cols[i].type_code = <int> spec[0]
-        cols[i].is_unsigned = <bint> spec[1]
-        cols[i].code = <int> spec[2]
-        enc = spec[3]
-        fn = spec[4]
-        cols[i].encoding = <PyObject *> enc if enc is not None else NULL
-        cols[i].converter = <PyObject *> fn if fn is not None else NULL
+    try:
+        for i in range(n):
+            spec = <tuple> PyTuple_GET_ITEM(colspecs, i)
+            cols[i].type_code = <int> spec[0]
+            cols[i].is_unsigned = <bint> spec[1]
+            cols[i].code = <int> spec[2]
+            enc = spec[3]
+            fn = spec[4]
+            cols[i].encoding = <PyObject *> enc if enc is not None else NULL
+            cols[i].converter = <PyObject *> fn if fn is not None else NULL
+    except BaseException:
+        if cols != stack_buf:
+            free(cols)
+        raise
     return cols
 
 
@@ -363,6 +375,7 @@ cdef tuple _parse_row_compiled(
         Py_ssize_t pos = 0
         Py_ssize_t i, length
         unsigned int c
+        unsigned long long ulen
         int kind
         tuple row = PyTuple_New(n)
         object value
@@ -379,13 +392,19 @@ cdef tuple _parse_row_compiled(
         if c < 251:
             length = <Py_ssize_t> c
         elif c == 252:
+            if size - pos < 2:
+                raise errors.InternalError("Truncated row packet")
             length = <Py_ssize_t> (p[pos] | (p[pos + 1] << 8))
             pos += 2
         elif c == 253:
+            if size - pos < 3:
+                raise errors.InternalError("Truncated row packet")
             length = <Py_ssize_t> (p[pos] | (p[pos + 1] << 8) | (p[pos + 2] << 16))
             pos += 3
         elif c == 254:
-            length = <Py_ssize_t> (
+            if size - pos < 8:
+                raise errors.InternalError("Truncated row packet")
+            ulen = (
                 <unsigned long long> p[pos]
                 | (<unsigned long long> p[pos + 1] << 8)
                 | (<unsigned long long> p[pos + 2] << 16)
@@ -396,9 +415,12 @@ cdef tuple _parse_row_compiled(
                 | (<unsigned long long> p[pos + 7] << 56)
             )
             pos += 8
+            if ulen > <unsigned long long> (size - pos):
+                raise errors.InternalError("Truncated row packet")
+            length = <Py_ssize_t> ulen
         else:
             raise errors.InternalError("Invalid length encoded integer in row")
-        if pos + length > size:
+        if length > size - pos:
             raise errors.InternalError("Truncated row packet")
 
         kind = cols[i].kind
@@ -501,6 +523,9 @@ def parse_rows_from_buffer(bytearray buf, Py_ssize_t pos, Py_ssize_t buf_len,
         _TextColSpec stack_cols[64]
         _TextColSpec *cols = NULL
 
+    if pos < 0 or buf_len < pos or buf_len > PyByteArray_GET_SIZE(buf):
+        raise ValueError("Invalid buffer bounds")
+
     while buf_len - pos >= 4:
         payload_len = <Py_ssize_t> (base[pos] | (base[pos + 1] << 8) | (base[pos + 2] << 16))
         if base[pos + 3] != seq_id:
@@ -537,6 +562,7 @@ cdef dict _parse_row_compiled_dict(
         Py_ssize_t pos = 0
         Py_ssize_t i, length
         unsigned int c
+        unsigned long long ulen
         int kind
         dict row = asyncmy_proto_dict_new_presized(n)
         object value
@@ -552,13 +578,19 @@ cdef dict _parse_row_compiled_dict(
         if c < 251:
             length = <Py_ssize_t> c
         elif c == 252:
+            if size - pos < 2:
+                raise errors.InternalError("Truncated row packet")
             length = <Py_ssize_t> (p[pos] | (p[pos + 1] << 8))
             pos += 2
         elif c == 253:
+            if size - pos < 3:
+                raise errors.InternalError("Truncated row packet")
             length = <Py_ssize_t> (p[pos] | (p[pos + 1] << 8) | (p[pos + 2] << 16))
             pos += 3
         elif c == 254:
-            length = <Py_ssize_t> (
+            if size - pos < 8:
+                raise errors.InternalError("Truncated row packet")
+            ulen = (
                 <unsigned long long> p[pos]
                 | (<unsigned long long> p[pos + 1] << 8)
                 | (<unsigned long long> p[pos + 2] << 16)
@@ -569,9 +601,12 @@ cdef dict _parse_row_compiled_dict(
                 | (<unsigned long long> p[pos + 7] << 56)
             )
             pos += 8
+            if ulen > <unsigned long long> (size - pos):
+                raise errors.InternalError("Truncated row packet")
+            length = <Py_ssize_t> ulen
         else:
             raise errors.InternalError("Invalid length encoded integer in row")
-        if pos + length > size:
+        if length > size - pos:
             raise errors.InternalError("Truncated row packet")
 
         kind = cols[i].kind
@@ -634,6 +669,8 @@ cdef dict _parse_row_as_dict(
 ):
     cdef _TextColSpec stack_cols[64]
     cdef Py_ssize_t n = len(converters)
+    if len(fields) < n:
+        raise ValueError("fields length must be >= converters length")
     cdef _TextColSpec *cols = _compile_text_cols(converters, stack_cols, 64)
     try:
         return _parse_row_compiled_dict(p, size, cols, fields, n)
@@ -653,6 +690,11 @@ cpdef object _parse_rows_from_buffer_as_dicts(
         unsigned int first
         _TextColSpec stack_cols[64]
         _TextColSpec *cols = NULL
+
+    if pos < 0 or buf_len < pos or buf_len > PyByteArray_GET_SIZE(buf):
+        raise ValueError("Invalid buffer bounds")
+    if len(fields) < n:
+        raise ValueError("fields length must be >= converters length")
 
     while buf_len - pos >= 4:
         payload_len = <Py_ssize_t> (base[pos] | (base[pos + 1] << 8) | (base[pos + 2] << 16))
@@ -691,7 +733,7 @@ cdef tuple _parse_binary_row_compiled(
         Py_ssize_t pos = 1 + bitmap_len
         const unsigned char *bitmap = p + 1
         Py_ssize_t i, length
-        unsigned int c, u32
+        unsigned int c, u32, days_u, usec_u
         unsigned long long u64
         int type_code, code, L
         int year, month, day, hour, minute, second
@@ -712,13 +754,13 @@ cdef tuple _parse_binary_row_compiled(
         type_code = cols[i].type_code
 
         if type_code == 3 or type_code == 9:  # LONG, INT24 (both 4 bytes)
-            if pos + 4 > size:
+            if size - pos < 4:
                 raise errors.InternalError("Truncated binary row packet")
             u32 = p[pos] | (p[pos + 1] << 8) | (p[pos + 2] << 16) | (<unsigned int> p[pos + 3] << 24)
             value = u32 if cols[i].is_unsigned else <int> u32
             pos += 4
         elif type_code == 8:  # LONGLONG
-            if pos + 8 > size:
+            if size - pos < 8:
                 raise errors.InternalError("Truncated binary row packet")
             u64 = (
                 <unsigned long long> p[pos]
@@ -733,29 +775,37 @@ cdef tuple _parse_binary_row_compiled(
             value = u64 if cols[i].is_unsigned else <long long> u64
             pos += 8
         elif type_code == 1:  # TINY
+            if size - pos < 1:
+                raise errors.InternalError("Truncated binary row packet")
             value = <unsigned int> p[pos] if cols[i].is_unsigned else <int> (<signed char> p[pos])
             pos += 1
         elif type_code == 2 or type_code == 13:  # SHORT, YEAR
+            if size - pos < 2:
+                raise errors.InternalError("Truncated binary row packet")
             c = p[pos] | (p[pos + 1] << 8)
             value = c if (cols[i].is_unsigned or type_code == 13) else <int> (<short> c)
             pos += 2
         elif type_code == 5:  # DOUBLE
-            if pos + 8 > size:
+            if size - pos < 8:
                 raise errors.InternalError("Truncated binary row packet")
             memcpy(&dv, p + pos, 8)
             value = PyFloat_FromDouble(dv)
             pos += 8
         elif type_code == 4:  # FLOAT
+            if size - pos < 4:
+                raise errors.InternalError("Truncated binary row packet")
             memcpy(&fv, p + pos, 4)
             value = PyFloat_FromDouble(<double> fv)
             pos += 4
         elif type_code == 7 or type_code == 12:  # TIMESTAMP, DATETIME
+            if size - pos < 1:
+                raise errors.InternalError("Truncated binary row packet")
             L = p[pos]
             pos += 1
             if L == 0:
                 value = None
             else:
-                if pos + L > size:
+                if L < 4 or L > size - pos:
                     raise errors.InternalError("Truncated binary row packet")
                 year = p[pos] | (p[pos + 1] << 8)
                 month = p[pos + 2]
@@ -767,51 +817,77 @@ cdef tuple _parse_binary_row_compiled(
                 else:
                     hour = minute = second = 0
                 if L >= 11:
-                    usec = (
-                        p[pos + 7] | (p[pos + 8] << 8)
-                        | (p[pos + 9] << 16) | (<long> p[pos + 10] << 24)
+                    usec_u = (
+                        <unsigned int> p[pos + 7]
+                        | (<unsigned int> p[pos + 8] << 8)
+                        | (<unsigned int> p[pos + 9] << 16)
+                        | (<unsigned int> p[pos + 10] << 24)
                     )
                 else:
-                    usec = 0
-                if year >= 1 and 1 <= month <= 12 and 1 <= day <= 31:
-                    value = datetime.datetime_new(year, month, day, hour, minute, second, usec, None)
+                    usec_u = 0
+                if (
+                    1 <= year <= 9999
+                    and 1 <= month <= 12
+                    and 1 <= day <= _days_in_month(year, month)
+                    and 0 <= hour < 24
+                    and 0 <= minute < 60
+                    and 0 <= second < 60
+                    and usec_u < 1000000
+                ):
+                    value = datetime.datetime_new(
+                        year, month, day, hour, minute, second, <long> usec_u, None
+                    )
                 else:
                     value = None
                 pos += L
         elif type_code == 10 or type_code == 14:  # DATE, NEWDATE
+            if size - pos < 1:
+                raise errors.InternalError("Truncated binary row packet")
             L = p[pos]
             pos += 1
             if L == 0:
                 value = None
             else:
-                if pos + L > size:
+                if L < 4 or L > size - pos:
                     raise errors.InternalError("Truncated binary row packet")
                 year = p[pos] | (p[pos + 1] << 8)
                 month = p[pos + 2]
                 day = p[pos + 3]
-                if year >= 1 and 1 <= month <= 12 and 1 <= day <= 31:
+                if 1 <= year <= 9999 and 1 <= month <= 12 and 1 <= day <= _days_in_month(year, month):
                     value = datetime.date_new(year, month, day)
                 else:
                     value = None
                 pos += L
         elif type_code == 11:  # TIME
+            if size - pos < 1:
+                raise errors.InternalError("Truncated binary row packet")
             L = p[pos]
             pos += 1
             if L == 0:
                 value = datetime.timedelta_new(0, 0, 0)
             else:
-                if pos + L > size:
+                if L < 8 or L > size - pos:
                     raise errors.InternalError("Truncated binary row packet")
-                days = (
-                    p[pos + 1] | (p[pos + 2] << 8)
-                    | (p[pos + 3] << 16) | (<long> p[pos + 4] << 24)
+                days_u = (
+                    <unsigned int> p[pos + 1]
+                    | (<unsigned int> p[pos + 2] << 8)
+                    | (<unsigned int> p[pos + 3] << 16)
+                    | (<unsigned int> p[pos + 4] << 24)
                 )
+                if days_u > 999999999:
+                    raise errors.InternalError("Invalid TIME value in binary row packet")
+                days = <long> days_u
                 secs = p[pos + 5] * 3600 + p[pos + 6] * 60 + p[pos + 7]
                 if L >= 12:
-                    usec = (
-                        p[pos + 8] | (p[pos + 9] << 8)
-                        | (p[pos + 10] << 16) | (<long> p[pos + 11] << 24)
+                    usec_u = (
+                        <unsigned int> p[pos + 8]
+                        | (<unsigned int> p[pos + 9] << 8)
+                        | (<unsigned int> p[pos + 10] << 16)
+                        | (<unsigned int> p[pos + 11] << 24)
                     )
+                    if usec_u >= 1000000:
+                        raise errors.InternalError("Invalid TIME microseconds in binary row packet")
+                    usec = <long> usec_u
                 else:
                     usec = 0
                 if p[pos]:  # negative
@@ -828,13 +904,19 @@ cdef tuple _parse_binary_row_compiled(
             if c < 251:
                 length = <Py_ssize_t> c
             elif c == 252:
+                if size - pos < 2:
+                    raise errors.InternalError("Truncated binary row packet")
                 length = <Py_ssize_t> (p[pos] | (p[pos + 1] << 8))
                 pos += 2
             elif c == 253:
+                if size - pos < 3:
+                    raise errors.InternalError("Truncated binary row packet")
                 length = <Py_ssize_t> (p[pos] | (p[pos + 1] << 8) | (p[pos + 2] << 16))
                 pos += 3
             elif c == 254:
-                length = <Py_ssize_t> (
+                if size - pos < 8:
+                    raise errors.InternalError("Truncated binary row packet")
+                u64 = (
                     <unsigned long long> p[pos]
                     | (<unsigned long long> p[pos + 1] << 8)
                     | (<unsigned long long> p[pos + 2] << 16)
@@ -845,9 +927,12 @@ cdef tuple _parse_binary_row_compiled(
                     | (<unsigned long long> p[pos + 7] << 56)
                 )
                 pos += 8
+                if u64 > <unsigned long long> (size - pos):
+                    raise errors.InternalError("Truncated binary row packet")
+                length = <Py_ssize_t> u64
             else:
                 raise errors.InternalError("Invalid length encoded integer in binary row")
-            if pos + length > size:
+            if length > size - pos:
                 raise errors.InternalError("Truncated binary row packet")
             code = cols[i].code
             if code == 0:
@@ -892,6 +977,9 @@ def parse_binary_rows_from_buffer(bytearray buf, Py_ssize_t pos, Py_ssize_t buf_
         _BinColSpec stack_cols[64]
         _BinColSpec *cols = NULL
 
+    if pos < 0 or buf_len < pos or buf_len > PyByteArray_GET_SIZE(buf):
+        raise ValueError("Invalid buffer bounds")
+
     while buf_len - pos >= 4:
         payload_len = <Py_ssize_t> (base[pos] | (base[pos + 1] << 8) | (base[pos + 2] << 16))
         if base[pos + 3] != seq_id:
@@ -933,6 +1021,9 @@ def skip_packets_from_buffer(bytearray buf, Py_ssize_t pos, Py_ssize_t buf_len,
         const unsigned char *base = <const unsigned char *> PyByteArray_AS_STRING(buf)
         Py_ssize_t payload_len
         Py_ssize_t skipped = 0
+
+    if pos < 0 or buf_len < pos or buf_len > PyByteArray_GET_SIZE(buf):
+        raise ValueError("Invalid buffer bounds")
 
     while skipped < count and buf_len - pos >= 4:
         payload_len = <Py_ssize_t> (base[pos] | (base[pos + 1] << 8) | (base[pos + 2] << 16))
@@ -987,6 +1078,8 @@ cpdef object _parse_cached_binary_result(
             ):
                 return None  # Reprepare/parameter types can change metadata.
             column += 1
+        elif length < 5 or base[pos + 4] != 0xFE:
+            return None
         pos += length + 4
         seq_id = (seq_id + 1) & 0xFF
         metadata_packets -= 1
@@ -1040,7 +1133,7 @@ cpdef object _parse_cached_binary_result(
             if cols != stack_cols:
                 free(cols)
     return (
-        next_pos, seq_id, rows, status if deprecate_eof else 0,
+        next_pos, seq_id, rows, status,
         warnings, status & SERVER_MORE_RESULTS_EXISTS,
     )
 
@@ -1213,7 +1306,7 @@ cdef object _parse_text_response_from_buffer(
         next_pos,
         seq_id,
         rows_out,
-        status if deprecate_eof else 0,
+        status,
         warnings,
         status & SERVER_MORE_RESULTS_EXISTS,
         <tuple> PyTuple_GET_ITEM(matched, 1),
@@ -1366,7 +1459,7 @@ cdef _append_binary_value(bytearray values, object v, str encoding):
         values.append(datetime.PyDateTime_TIME_GET_SECOND(v))
         _write_u32(values, datetime.PyDateTime_TIME_GET_MICROSECOND(v))
     elif isinstance(v, Decimal):
-        encoded = format(v, "f").encode("ascii")
+        encoded = (<str> _decimal2literal(v, None)).encode("ascii")
         _write_lenenc(values, PyBytes_GET_SIZE(encoded))
         values += encoded
     else:
@@ -1623,7 +1716,7 @@ cpdef bytes pack_binary_params(tuple args, str encoding):
         elif isinstance(v, Decimal):
             types.append(246)  # MYSQL_TYPE_NEWDECIMAL
             types.append(0)
-            encoded = format(v, "f").encode("ascii")
+            encoded = (<str> _decimal2literal(v, None)).encode("ascii")
             _write_lenenc(values, PyBytes_GET_SIZE(encoded))
             values += encoded
         else:
@@ -1657,34 +1750,46 @@ cdef class MysqlPacket:
     cpdef bytes get_all_data(self):
         return self._data
 
-    cdef inline bytes _read_fast(self, Py_ssize_t size):
-        """Fast internal read without bounds checking."""
+    cdef inline void _check_bounds(self, Py_ssize_t size) except *:
         cdef Py_ssize_t pos = self._position
+        if size < 0 or pos < 0 or pos > self._size or size > self._size - pos:
+            raise errors.InternalError("Truncated packet")
+
+    cdef inline bytes _read_fast(self, Py_ssize_t size):
+        """Fast internal read with bounds checking."""
+        cdef Py_ssize_t pos = self._position
+        if size < 0 or pos < 0 or pos > self._size or size > self._size - pos:
+            raise errors.InternalError("Truncated packet")
+        cdef bytes result = PyBytes_FromStringAndSize(<const char *> (self._ptr + pos), size)
         self._position = pos + size
-        return PyBytes_FromStringAndSize(<const char *> (self._ptr + pos), size)
+        return result
 
     cpdef bytes read(self, Py_ssize_t size):
         """
         Read the first 'size' bytes in packet and advance cursor past them.
         """
         cdef Py_ssize_t pos = self._position
-        if pos + size > self._size:
+        if size < 0 or pos < 0 or pos > self._size or size > self._size - pos:
             error = (
                     "Result length not requested length:\n"
                     "Expected=%s.  Actual=%s.  Position: %s.  Data Length: %s"
                     % (size, self._size - pos, pos, self._size)
             )
             raise AssertionError(error)
+        cdef bytes result = PyBytes_FromStringAndSize(<const char *> (self._ptr + pos), size)
         self._position = pos + size
-        return PyBytes_FromStringAndSize(<const char *> (self._ptr + pos), size)
+        return result
 
     cpdef bytes read_all(self):
         """Read all remaining data in the packet.
 
         (Subsequent read() will return errors.)
         """
+        cdef Py_ssize_t pos = self._position
+        if pos < 0 or pos > self._size:
+            raise errors.InternalError("Truncated packet")
         cdef bytes result = PyBytes_FromStringAndSize(
-            <const char *> (self._ptr + self._position), self._size - self._position
+            <const char *> (self._ptr + pos), self._size - pos
         )
         self._position = 0
         return result
@@ -1693,13 +1798,13 @@ cdef class MysqlPacket:
         """
         Advance the cursor in data buffer 'length' bytes.
         """
-        cdef Py_ssize_t new_position = self._position + length
-        if new_position < 0 or new_position > self._size:
+        cdef Py_ssize_t pos = self._position
+        if length < -pos or length > self._size - pos:
             raise Exception(
                 "Invalid advance amount (%s) for cursor.  "
-                "Position=%s" % (length, new_position)
+                "Position=%s" % (length, pos)
             )
-        self._position = new_position
+        self._position = pos + length
 
     cpdef rewind(self, Py_ssize_t position=0):
         """
@@ -1722,26 +1827,31 @@ cdef class MysqlPacket:
         return self._data[position: (position + length)]
 
     cpdef unsigned int read_uint8(self):
+        self._check_bounds(1)
         cdef unsigned int result = self._ptr[self._position]
         self._position += 1
         return result
 
     cpdef unsigned int read_uint16(self):
+        self._check_bounds(2)
         cdef const unsigned char *p = self._ptr + self._position
         self._position += 2
         return p[0] | (p[1] << 8)
 
     cpdef unsigned int read_uint24(self):
+        self._check_bounds(3)
         cdef const unsigned char *p = self._ptr + self._position
         self._position += 3
         return p[0] | (p[1] << 8) | (p[2] << 16)
 
     cpdef unsigned int read_uint32(self):
+        self._check_bounds(4)
         cdef const unsigned char *p = self._ptr + self._position
         self._position += 4
         return p[0] | (p[1] << 8) | (p[2] << 16) | (<unsigned int> p[3] << 24)
 
     cpdef unsigned long long read_uint64(self):
+        self._check_bounds(8)
         cdef const unsigned char *p = self._ptr + self._position
         self._position += 8
         return (
@@ -1757,14 +1867,19 @@ cdef class MysqlPacket:
 
     cpdef bytes read_string(self):
         cdef:
-            const char *start = <const char *> (self._ptr + self._position)
-            Py_ssize_t remaining = self._size - self._position
+            Py_ssize_t pos = self._position
+            Py_ssize_t remaining
+            const char *start
             const char *end
+        if pos < 0 or pos >= self._size:
+            return None
+        start = <const char *> (self._ptr + pos)
+        remaining = self._size - pos
         end = <const char *> memchr(start, 0, remaining)
         if end == NULL:
             return None
         cdef bytes result = PyBytes_FromStringAndSize(start, end - start)
-        self._position += (end - start) + 1
+        self._position = pos + (end - start) + 1
         return result
 
     cpdef read_length_encoded_integer(self):
@@ -1774,6 +1889,7 @@ cdef class MysqlPacket:
         Length coded numbers can be anywhere from 1 to 9 bytes depending
         on the value of the first byte.
         """
+        self._check_bounds(1)
         cdef unsigned int c = self._ptr[self._position]
         self._position += 1
         if c == 251:  # NULL_COLUMN
@@ -1797,8 +1913,10 @@ cdef class MysqlPacket:
         """
         cdef:
             unsigned int c
+            unsigned long long ulen
             Py_ssize_t length
 
+        self._check_bounds(1)
         c = self._ptr[self._position]
         self._position += 1
 
@@ -1811,7 +1929,10 @@ cdef class MysqlPacket:
         elif c == 253:
             length = <Py_ssize_t> self.read_uint24()
         elif c == 254:
-            length = <Py_ssize_t> self.read_uint64()
+            ulen = self.read_uint64()
+            if ulen > <unsigned long long> (self._size - self._position):
+                raise errors.InternalError("Truncated packet")
+            length = <Py_ssize_t> ulen
         else:
             return None
         return self._read_fast(length)
@@ -1832,6 +1953,7 @@ cdef class MysqlPacket:
 
     cpdef tuple read_struct(self, str fmt):
         s = getattr(structs, fmt[1:])
+        self._check_bounds(s.size)
         result = s.unpack_from(self._data, self._position)
         self._position += s.size
         return tuple(result)
@@ -2119,6 +2241,32 @@ cdef inline void _ba_append(bytearray ba, const char *src, Py_ssize_t n) except 
     memcpy(PyByteArray_AS_STRING(ba) + cur, src, n)
 
 
+cdef const char *_HEX_DIGITS = "0123456789abcdef"
+
+
+cdef void _ba_append_hex_bytes(
+    bytearray ba, const unsigned char *p, Py_ssize_t n
+) except *:
+    cdef:
+        Py_ssize_t cur = PyByteArray_GET_SIZE(ba)
+        Py_ssize_t avail = PY_SSIZE_T_MAX - cur
+        Py_ssize_t i
+        char *dst
+        unsigned char b
+    if avail < 11 or n > (avail - 11) >> 1:
+        raise MemoryError()
+    if PyByteArray_Resize(ba, cur + 11 + n * 2) < 0:
+        raise MemoryError()
+    dst = PyByteArray_AS_STRING(ba) + cur
+    memcpy(dst, "_binary X'", 10)
+    dst += 10
+    for i in range(n):
+        b = p[i]
+        dst[i * 2] = _HEX_DIGITS[b >> 4]
+        dst[i * 2 + 1] = _HEX_DIGITS[b & 0x0F]
+    dst[n * 2] = 39  # '\''
+
+
 cdef void _ba_append_escaped(
     bytearray ba, const unsigned char *p, Py_ssize_t n, bint no_backslash_escapes
 ) except *:
@@ -2228,7 +2376,7 @@ cpdef object _format_executemany_batches(
                     _ba_append_escaped(buf, <const unsigned char *> utf8, slen, no_backslash_escapes)
                 else:
                     PyErr_Clear()
-                    encoded = (<str> v).encode("utf8", "surrogateescape")
+                    encoded = (<str> v).encode("utf8")
                     _ba_append_escaped(
                         buf,
                         <const unsigned char *> PyBytes_AS_STRING(encoded),
@@ -2257,20 +2405,16 @@ cpdef object _format_executemany_batches(
             elif type(v) is bool:
                 _ba_append(buf, "1" if v else "0", 1)
             elif type(v) is bytes:
-                _ba_append(buf, "_binary", 7)
-                _ba_append_escaped(
+                _ba_append_hex_bytes(
                     buf,
                     <const unsigned char *> PyBytes_AS_STRING(<bytes> v),
                     PyBytes_GET_SIZE(<bytes> v),
-                    False,
                 )
             elif type(v) is bytearray:
-                _ba_append(buf, "_binary", 7)
-                _ba_append_escaped(
+                _ba_append_hex_bytes(
                     buf,
                     <const unsigned char *> PyByteArray_AS_STRING(<bytearray> v),
                     PyByteArray_GET_SIZE(<bytearray> v),
-                    False,
                 )
             elif type(v) is datetime.datetime:
                 usec = datetime.PyDateTime_DATE_GET_MICROSECOND(v)
@@ -2364,7 +2508,7 @@ cpdef object _format_executemany_batches(
                     )
                 _ba_append(buf, tmp, nwritten)
             elif type(v) is Decimal:
-                encoded = format(v, "f").encode("ascii")
+                encoded = (<str> _decimal2literal(v, None)).encode("ascii")
                 _ba_append(buf, PyBytes_AS_STRING(encoded), PyBytes_GET_SIZE(encoded))
             else:
                 return None

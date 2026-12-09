@@ -482,7 +482,7 @@ async def test_tls_connection_is_marked_secure():
     secure channel; if _secure stays False it takes the RSA branch and the
     server rejects it with 1045."""
     kwargs = {k: v for k, v in connection_kwargs.items() if k != "ssl"}
-    connection = Connection(ssl=True, **kwargs)
+    connection = Connection(ssl={"verify_mode": False}, **kwargs)
     try:
         await connection.connect()
     except OperationalError:
@@ -504,7 +504,7 @@ async def test_full_auth_over_tls():
     await admin.ensure_closed()
 
     kwargs = {k: v for k, v in connection_kwargs.items() if k != "ssl"}
-    connection = Connection(ssl=True, **kwargs)
+    connection = Connection(ssl={"verify_mode": False}, **kwargs)
     try:
         await connection.connect()
     except OperationalError as e:
@@ -683,3 +683,53 @@ async def test_large_first_column_with_deprecate_eof(cursor_name):
                 assert await cursor.fetchone() == (1,)
     finally:
         await conn.ensure_closed()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("charset", ["gbk", "gb18030", "big5", "sjis", "cp932", "utf8mb4"])
+async def test_escape_bytes_and_bytearray_as_hex(charset):
+    from asyncmy.constants.SERVER_STATUS import SERVER_STATUS_NO_BACKSLASH_ESCAPES
+
+    conn = Connection(charset=charset)
+    payload = b"\x81'\\x\x00"
+    expected = "_binary X'81275c7800'"
+    for status in (0, SERVER_STATUS_NO_BACKSLASH_ESCAPES):
+        conn.server_status = status
+        assert conn.escape(payload) == expected
+        assert conn.escape(bytearray(payload)) == expected
+        assert conn._quote_bytes(payload) == expected
+        assert conn.escape(b"") == "_binary X''"
+        mogrified = conn.cursor().mogrify("SELECT %s, %s", (payload, (payload,)))
+        assert mogrified == f"SELECT {expected}, ({expected})"
+        mogrified.encode(conn._encoding)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("charset", ["gbk", "gb18030", "big5", "sjis", "cp932", "utf8mb4"])
+@pytest.mark.parametrize("bad_value", ["\udc81'", "\udca1'"])
+async def test_strict_query_encoding_rejects_surrogates(charset, bad_value):
+    conn = Connection(charset=charset)
+    conn._connected = True
+    cur = conn.cursor()
+    sql = cur.mogrify("SELECT %s", (bad_value,))
+
+    with pytest.raises(UnicodeEncodeError):
+        await conn.query(sql)
+
+    with pytest.raises(UnicodeEncodeError):
+        await conn._execute_text_cursor(sql, cur, False)
+
+    with pytest.raises(UnicodeEncodeError):
+        await cur._do_execute_many(
+            "INSERT INTO t VALUES ", "(%s)", "", [(bad_value,)], 1024, conn._encoding
+        )
+
+    with pytest.raises(UnicodeEncodeError):
+        await cur._do_execute_many(
+            "INSERT INTO t VALUES ",
+            "(%(v)s)",
+            "",
+            [{"v": bad_value}],
+            1024,
+            conn._encoding,
+        )

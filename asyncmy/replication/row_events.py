@@ -443,7 +443,10 @@ class RowsEvent(BinLogEvent):
             return
 
         while self.packet.read_bytes < self.event_size:
+            prev_bytes = self.packet.read_bytes
             self._rows.append(self._fetch_one_row())
+            if self.packet.read_bytes <= prev_bytes:
+                raise ValueError("Malformed binlog row event: parser made no forward progress")
 
     @property
     def rows(self):

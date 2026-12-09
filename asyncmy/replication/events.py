@@ -81,6 +81,8 @@ class RotateEvent(BinLogEvent):
 
     def __init__(self, from_packet, event_size, table_map, ctl_connection, **kwargs):
         super().__init__(from_packet, event_size, table_map, ctl_connection, **kwargs)
+        if event_size < 8:
+            raise ValueError(f"Truncated RotateEvent: {event_size}")
         self.position = struct.unpack("<Q", self.packet.read(8))[0]
         self.next_binlog = self.packet.read(event_size - 8).decode()
 
@@ -108,6 +110,8 @@ class XidEvent(BinLogEvent):
 class HeartbeatLogEvent(BinLogEvent):
     def __init__(self, from_packet, event_size, table_map, ctl_connection, **kwargs):
         super().__init__(from_packet, event_size, table_map, ctl_connection, **kwargs)
+        if event_size < 0:
+            raise ValueError(f"Truncated HeartbeatLogEvent: {event_size}")
         self.ident = self.packet.read(event_size).decode()
 
 
@@ -130,9 +134,10 @@ class QueryEvent(BinLogEvent):
         self.schema = self.packet.read(self.schema_length)
         self.packet.advance(1)
 
-        self.query = self.packet.read(
-            event_size - 13 - self.status_vars_length - self.schema_length - 1
-        ).decode("utf-8")
+        query_len = event_size - 13 - self.status_vars_length - self.schema_length - 1
+        if query_len < 0:
+            raise ValueError(f"Truncated QueryEvent: {event_size}")
+        self.query = self.packet.read(query_len).decode("utf-8")
         # string[EOF]    query
 
 
@@ -148,6 +153,8 @@ class BeginLoadQueryEvent(BinLogEvent):
         super().__init__(from_packet, event_size, table_map, ctl_connection, **kwargs)
 
         # Payload
+        if event_size < 4:
+            raise ValueError(f"Truncated BeginLoadQueryEvent: {event_size}")
         self.file_id = self.packet.read_uint32()
         self.block_data = self.packet.read(event_size - 4)
 

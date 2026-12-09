@@ -116,6 +116,8 @@ class BinLogPacket:
             event_size_without_header = self.event_size - 23
         else:
             event_size_without_header = self.event_size - 19
+        if event_size_without_header < 0:
+            raise ValueError(f"Invalid binlog event size: {self.event_size}")
 
         self.event = None
         event_class = self._event_map.get(self.event_type, events.NotImplementedEvent)
@@ -251,6 +253,8 @@ class BinLogPacket:
         length = 0
         bits_read = 0
         while byte & 0x80 != 0:
+            if bits_read >= 35:
+                raise ValueError("Variable-length string length exceeds 5 bytes")
             byte = struct.unpack("!B", self.read(1))[0]
             length = length | ((byte & 0x7F) << bits_read)
             bits_read = bits_read + 7
@@ -335,20 +339,30 @@ class BinLogPacket:
         except TypeError:
             return n[0] + (n[1] << 8) + (n[2] << 16) + (n[3] << 24)
 
+    _MAX_JSONB_DEPTH = 100
+
     def read_binary_json(self, size):
         length = self.read_uint_by_size(size)
+        if length < 1:
+            raise ValueError("Truncated binary JSON value")
         payload = self.read(length)
         self.unread(payload)
         t = self.read_uint8()
 
-        return self.read_binary_json_type(t, length)
+        return self.read_binary_json_type(t, length, _depth=0)
 
-    def read_binary_json_type(self, t, length):
+    def read_binary_json_type(self, t, length, _depth=0):
+        if _depth > self._MAX_JSONB_DEPTH:
+            raise ValueError("Binary JSON nesting depth exceeded")
         large = t in (JSONB_TYPE_LARGE_OBJECT, JSONB_TYPE_LARGE_ARRAY)
         if t in (JSONB_TYPE_SMALL_OBJECT, JSONB_TYPE_LARGE_OBJECT):
-            return self.read_binary_json_object(length - 1, large)
+            if length < 1:
+                raise ValueError("Truncated binary JSON object")
+            return self.read_binary_json_object(length - 1, large, _depth=_depth + 1)
         elif t in (JSONB_TYPE_SMALL_ARRAY, JSONB_TYPE_LARGE_ARRAY):
-            return self.read_binary_json_array(length - 1, large)
+            if length < 1:
+                raise ValueError("Truncated binary JSON array")
+            return self.read_binary_json_array(length - 1, large, _depth=_depth + 1)
         elif t in (JSONB_TYPE_STRING,):
             return self.read_variable_length_string()
         elif t in (JSONB_TYPE_LITERAL,):
@@ -396,7 +410,9 @@ class BinLogPacket:
 
         raise ValueError("Json type %d is not handled" % t)
 
-    def read_binary_json_object(self, length, large):
+    def read_binary_json_object(self, length, large, _depth=0):
+        if _depth > self._MAX_JSONB_DEPTH:
+            raise ValueError("Binary JSON nesting depth exceeded")
         if large:
             elements = self.read_uint32()
             size = self.read_uint32()
@@ -436,12 +452,14 @@ class BinLogPacket:
                 data = value_type_inlined_lengths[i][2]
             else:
                 t = value_type_inlined_lengths[i][0]
-                data = self.read_binary_json_type(t, length)
+                data = self.read_binary_json_type(t, size, _depth=_depth)
             out[keys[i]] = data
 
         return out
 
-    def read_binary_json_array(self, length, large):
+    def read_binary_json_array(self, length, large, _depth=0):
+        if _depth > self._MAX_JSONB_DEPTH:
+            raise ValueError("Binary JSON nesting depth exceeded")
         if large:
             elements = self.read_uint32()
             size = self.read_uint32()
@@ -459,7 +477,7 @@ class BinLogPacket:
         def _read(x):
             if x[1] is None:
                 return x[2]
-            return self.read_binary_json_type(x[0], length)
+            return self.read_binary_json_type(x[0], size, _depth=_depth)
 
         return [_read(x) for x in values_type_offset_inline]
 

@@ -11,6 +11,7 @@ connection_kwargs = dict(
     port=int(os.getenv("MYSQL_PORT") or 3306),
     user=os.getenv("MYSQL_USER") or "root",
     password=os.getenv("MYSQL_PASS") or "123456",
+    allow_public_key_retrieval=True,
     echo=True,
 )
 

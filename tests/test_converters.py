@@ -2,7 +2,14 @@ import datetime
 
 import pytest
 
-from asyncmy.converters import convert_datetime, escape_item, escape_str, escape_timedelta
+from asyncmy.converters import (
+    convert_datetime,
+    escape_bytes,
+    escape_bytes_prefixed,
+    escape_item,
+    escape_str,
+    escape_timedelta,
+)
 
 
 class CustomDate(datetime.date):
@@ -22,6 +29,20 @@ def test_escape_str():
     # so it should accept values that are not strings as well.
     assert escape_str(datetime.date(2023, 6, 2)) == "'2023-06-02'"
     assert escape_str(CustomDate(2023, 6, 2)) == "'2023-06-02'"
+
+
+def test_escape_bytes_hex():
+    for raw, expected in (
+        (b"", "_binary X''"),
+        (b"abc", "_binary X'616263'"),
+        (b"raw\x00'\\x", "_binary X'72617700275c78'"),
+        (b"\x81'x", "_binary X'812778'"),
+        (b"\xa1'x", "_binary X'a12778'"),
+    ):
+        assert escape_bytes(raw) == expected
+        assert escape_bytes_prefixed(raw) == expected
+        assert escape_item(raw, "gbk") == expected
+        expected.encode("ascii")
 
 
 def test_convert_datetime():

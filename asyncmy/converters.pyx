@@ -10,6 +10,7 @@ from decimal import Decimal
 
 from cpython cimport datetime
 from cpython.bytes cimport PyBytes_AS_STRING, PyBytes_GET_SIZE
+from libc.math cimport isfinite
 
 from .constants.FIELD_TYPE import *
 from .errors import ProgrammingError
@@ -71,11 +72,13 @@ cpdef escape_item(val, str charset, mapping: dict = None):
 
     if encoder is escape_sequence:
         val = encoder(val, charset, mapping)
+    elif encoder is escape_str and charset in ("sjis", "ujis"):
+        val = _escape_str_jis(val, mapping)
     else:
         val = encoder(val, mapping)
     return val
 
-cpdef str escape_sequence(tuple val, str charset, mapping: dict = None):
+cpdef str escape_sequence(val, str charset, mapping: dict = None):
     n = []
     for item in val:
         quoted = escape_item(item, charset, mapping)
@@ -95,7 +98,7 @@ cpdef str escape_int(value, mapping: dict = None):
 
 cpdef str escape_float(double value, mapping: dict = None):
     s = repr(value)
-    if s in ("inf", "nan"):
+    if not isfinite(value):
         raise ProgrammingError("%s can not be used with MySQL" % s)
     if "e" not in s:
         s += "e0"
@@ -117,17 +120,6 @@ cdef inline bint _str_needs_escape(str s):
             return True
     return False
 
-cdef inline bint _bytes_need_escape(bytes value):
-    cdef:
-        const unsigned char *p = <const unsigned char *> PyBytes_AS_STRING(value)
-        Py_ssize_t i, n = PyBytes_GET_SIZE(value)
-        unsigned char c
-    for i in range(n):
-        c = p[i]
-        if c == 0 or c == 10 or c == 13 or c == 26 or c == 34 or c == 39 or c == 92:
-            return True
-    return False
-
 cpdef str escape_string(value, mapping: dict = None):
     """
     escapes *value* without adding quote.
@@ -137,20 +129,27 @@ cpdef str escape_string(value, mapping: dict = None):
     # Fast path: most strings contain nothing that needs escaping.
     if type(value) is str and not _str_needs_escape(<str> value):
         return <str> value
+    if isinstance(value, str):
+        return str.translate(value, _escape_table)
     return value.translate(_escape_table)
 
-cpdef str escape_bytes_prefixed(bytes value, mapping: dict = None):
-    if not _bytes_need_escape(value):
-        return "_binary'%s'" % value.decode("ascii", "surrogateescape")
-    return "_binary'%s'" % value.decode("ascii", "surrogateescape").translate(_escape_table)
+cpdef str escape_bytes_prefixed(value, mapping: dict = None):
+    return "_binary X'%s'" % value.hex()
 
-cpdef str escape_bytes(bytes value, mapping: dict = None):
-    if not _bytes_need_escape(value):
-        return "'%s'" % value.decode("ascii", "surrogateescape")
-    return "'%s'" % value.decode("ascii", "surrogateescape").translate(_escape_table)
+cpdef str escape_bytes(value, mapping: dict = None):
+    return "_binary X'%s'" % value.hex()
 
 cpdef str escape_str(value, mapping: dict = None):
-    return "'%s'" % escape_string(str(value), mapping)
+    cdef str s = value if type(value) is str else str(value)
+    return "'%s'" % escape_string(s, mapping)
+
+cpdef str _escape_str_no_backslash(value, mapping: dict = None):
+    cdef str s = value if type(value) is str else str(value)
+    return "'%s'" % str.replace(s, "'", "''")
+
+cpdef str _escape_str_jis(value, mapping: dict = None):
+    cdef str s = value if type(value) is str else str(value)
+    return "'%s'" % str.replace(escape_string(s, mapping), "\u00a5", "\\\\")
 
 cpdef str escape_None(value, mapping: dict = None):
     return "NULL"
@@ -191,6 +190,10 @@ cpdef str escape_struct_time(obj: time.struct_time, mapping: dict = None):
     return escape_datetime(datetime.datetime(*obj[:6]))
 
 cpdef str decimal2literal(o, d):
+    if not o.is_finite():
+        raise ProgrammingError("%s can not be used with MySQL" % (o,))
+    if o != 0 and abs(o.adjusted()) > 1000:
+        raise ProgrammingError("Decimal exponent out of range for MySQL: %r" % (o,))
     return format(o, "f")
 
 cpdef int _convert_second_fraction(s):
@@ -547,6 +550,7 @@ cdef dict encoders = {
     float: escape_float,
     str: escape_str,
     bytes: escape_bytes,
+    bytearray: escape_bytes,
     tuple: escape_sequence,
     list: escape_sequence,
     set: escape_sequence,

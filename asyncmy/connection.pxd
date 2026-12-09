@@ -41,6 +41,6 @@ cdef class MySQLResult:
         tuple _binary_colspecs
         list _pending_rows
         Py_ssize_t _pending_idx
-        bint _deprecate_eof, _as_dicts
+        bint _deprecate_eof, _as_dicts, _has_server_status
     cpdef list _take_pending_rows(self, limit=*)
     cdef _read_row_from_packet(self, packet)

@@ -140,8 +140,10 @@ _map_error(
 
 cpdef raise_mysql_exception(bytes data):
     cdef object sqlstate
+    if len(data) < 3:
+        raise InternalError(0, "Truncated error packet")
     errno = H.unpack(data[1:3])[0]
-    if data[3] == ord("#"):
+    if len(data) >= 9 and data[3] == ord("#"):
         # SQL state marker: '#' followed by the 5-character SQLSTATE.
         sqlstate = data[4:9].decode("ascii", "replace")
         err_val = data[9:].decode("utf-8", "replace")

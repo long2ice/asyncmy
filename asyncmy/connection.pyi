@@ -132,6 +132,8 @@ class Connection:
         query_callback=None,
         ssl=None,
         stmt_cache_size=0,
+        enable_cleartext_plugin=False,
+        allow_public_key_retrieval=False,
         db=None,
     ): ...
     def close(self) -> None:
@@ -340,5 +342,7 @@ def connect(
     server_public_key=None,
     ssl=None,
     stmt_cache_size=0,
+    enable_cleartext_plugin=False,
+    allow_public_key_retrieval=False,
     db=None,
 ) -> _ConnectionContextManager[Connection]: ...

@@ -7,7 +7,7 @@ from .errors import OperationalError
 try:
     from cryptography.hazmat.backends import default_backend
     from cryptography.hazmat.primitives import hashes, serialization
-    from cryptography.hazmat.primitives.asymmetric import padding
+    from cryptography.hazmat.primitives.asymmetric import padding, rsa
 
     _have_cryptography = True
 except ImportError:
@@ -122,9 +122,11 @@ def _xor_password(password, salt):
     # Trailing NUL character will be added in Auth Switch Request.
     # See https://github.com/mysql/mysql-server/blob/7d10c82196c8e45554f27c00681474a9fb86d137/sql/auth/sha2_password.cc#L939-L945
     salt = salt[:SCRAMBLE_LENGTH]
+    salt_len = len(salt)
+    if salt_len == 0:
+        raise OperationalError(2061, "Empty authentication salt from server")
     password_bytes = bytearray(password)
     # salt = bytearray(salt)  # for PY2 compat.
-    salt_len = len(salt)
     for i in range(len(password_bytes)):
         password_bytes[i] ^= salt[i % salt_len]
     return bytes(password_bytes)
@@ -143,6 +145,8 @@ def sha2_rsa_encrypt(password, salt, public_key):
         )
     message = _xor_password(password + b"\0", salt)
     rsa_key = serialization.load_pem_public_key(public_key, default_backend())
+    if not isinstance(rsa_key, rsa.RSAPublicKey) or rsa_key.key_size < 1024:
+        raise OperationalError(2061, "Server provided an invalid or weak RSA public key")
     return rsa_key.encrypt(
         message,
         padding.OAEP(
@@ -153,6 +157,15 @@ def sha2_rsa_encrypt(password, salt, public_key):
     )
 
 
+def _require_public_key_retrieval(conn):
+    if not getattr(conn, "_allow_public_key_retrieval", False):
+        raise OperationalError(
+            2061,
+            "Public key retrieval is not allowed over an insecure connection; "
+            "enable TLS (ssl=True), pin server_public_key, or set allow_public_key_retrieval=True",
+        )
+
+
 async def sha256_password_auth(conn, pkt):
     if conn._secure:
         data = conn._password + b"\0"
@@ -160,10 +173,14 @@ async def sha256_password_auth(conn, pkt):
 
     if pkt.is_auth_switch_request():
         conn.salt = pkt.read_all()
+        if conn.salt.endswith(b"\0"):
+            conn.salt = conn.salt[:-1]
         if not conn._server_public_key and conn._password:
+            _require_public_key_retrieval(conn)
             pkt = await _roundtrip(conn, b"\1")
 
-    if pkt.is_extra_auth_data():
+    if not conn._server_public_key and pkt.is_extra_auth_data():
+        _require_public_key_retrieval(conn)
         conn._server_public_key = pkt.get_all_data()[1:]
 
     if conn._password:
@@ -186,6 +203,7 @@ def scramble_caching_sha2(password, nonce):
     if not password:
         return b""
 
+    nonce = nonce[:SCRAMBLE_LENGTH]
     p1 = hashlib.sha256(password).digest()
     p2 = hashlib.sha256(p1).digest()
     p3 = hashlib.sha256(p2 + nonce).digest()
@@ -205,6 +223,8 @@ async def caching_sha2_password_auth(conn, pkt):
     if pkt.is_auth_switch_request():
         # Try from fast auth
         conn.salt = pkt.read_all()
+        if conn.salt.endswith(b"\0"):
+            conn.salt = conn.salt[:-1]
         scrambled = scramble_caching_sha2(conn._password, conn.salt)
         pkt = await _roundtrip(conn, scrambled)
     # else: fast auth is tried in initial handshake
@@ -234,6 +254,7 @@ async def caching_sha2_password_auth(conn, pkt):
         return await _roundtrip(conn, conn._password + b"\0")
 
     if not conn._server_public_key:
+        _require_public_key_retrieval(conn)
         pkt = await _roundtrip(conn, b"\x02")  # Request public key
         if not pkt.is_extra_auth_data():
             raise OperationalError(
@@ -244,3 +265,4 @@ async def caching_sha2_password_auth(conn, pkt):
 
     data = sha2_rsa_encrypt(conn._password, conn.salt, conn._server_public_key)
     pkt = await _roundtrip(conn, data)
+    return pkt

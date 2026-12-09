@@ -54,16 +54,21 @@ class ReportSlave:
         elif isinstance(value, dict):
             for key in ["hostname", "username", "password", "port"]:
                 try:
-                    setattr(self, key, value[key])
+                    val = int(value[key]) if key == "port" else value[key]
+                    setattr(self, f"_{key}", val)
                 except KeyError:
                     pass
         else:
             self._hostname = value
 
     def encoded(self, server_id: int, master_id: int = 0):
-        len_hostname = len(self._hostname.encode())
-        len_username = len(self._username.encode())
-        len_password = len(self._password.encode())
+        max_field_len = 255  # 1-byte length prefix
+        hostname_b = self._hostname.encode()[:max_field_len]
+        username_b = self._username.encode()[:max_field_len]
+        password_b = self._password.encode()[:max_field_len]
+        len_hostname = len(hostname_b)
+        len_username = len(username_b)
+        len_password = len(password_b)
 
         packet_len = (
             1
@@ -79,15 +84,16 @@ class ReportSlave:
             + 4  # replication rank
         )  # master-id
 
-        max_string_len = 257  # one byte for length + 256 chars
-
         return (
-            struct.pack("<i", packet_len)
+            struct.pack("<I", packet_len)
             + struct.pack("!B", COM_REGISTER_SLAVE)
             + struct.pack("<L", server_id)
-            + struct.pack("<%dp" % min(max_string_len, len_hostname + 1), self._hostname.encode())
-            + struct.pack("<%dp" % min(max_string_len, len_username + 1), self._username.encode())
-            + struct.pack("<%dp" % min(max_string_len, len_password + 1), self._password.encode())
+            + struct.pack("!B", len_hostname)
+            + hostname_b
+            + struct.pack("!B", len_username)
+            + username_b
+            + struct.pack("!B", len_password)
+            + password_b
             + struct.pack("<H", self._port)
             + struct.pack("<l", 0)
             + struct.pack("<l", master_id)
@@ -194,7 +200,7 @@ class BinLogStream:
             if self._use_checksum:
                 await cursor.execute("set @master_binlog_checksum= @@global.binlog_checksum")
             if self._slave_uuid:
-                await cursor.execute(f"set @slave_uuid= '{self._slave_uuid}'")
+                await cursor.execute("set @slave_uuid = %s", (self._slave_uuid,))
             if self._slave_heartbeat:
                 heartbeat = float(min(MAX_HEARTBEAT / 2.0, self._slave_heartbeat))
                 if heartbeat > MAX_HEARTBEAT:
@@ -209,40 +215,24 @@ class BinLogStream:
                     if master_status is None:
                         raise BinLogNotEnabledError("MySQL binary logging is not enabled.")
                     self._master_log_file, self._master_log_position = master_status[:2]
-                prelude = struct.pack("<i", len(self._master_log_file) + 11) + struct.pack(
-                    "!B", COM_BINLOG_DUMP
-                )
+                master_log_file_bytes = self._master_log_file.encode()
+                payload = struct.pack("!B", COM_BINLOG_DUMP)
 
                 if self._resume_stream:
-                    prelude += struct.pack("<I", self._master_log_position)
+                    payload += struct.pack("<I", self._master_log_position)
                 else:
-                    prelude += struct.pack("<I", 4)
+                    payload += struct.pack("<I", 4)
 
                 flags = 0
                 if not self._blocking:
                     flags |= BINLOG_DUMP_NON_BLOCK
-                prelude += struct.pack("<H", flags)
+                payload += struct.pack("<H", flags)
 
-                prelude += struct.pack("<I", self._server_id)
-                prelude += self._master_log_file.encode()
+                payload += struct.pack("<I", self._server_id)
+                payload += master_log_file_bytes
             else:
                 gtid_set = GtidSet(self._master_auto_position)
-                encoded_data_size = gtid_set.encoded_length
-
-                header_size = (
-                    2
-                    + 4  # binlog_flags
-                    + 4  # server_id
-                    + 4  # binlog_name_info_size
-                    + 8  # empty binlog name
-                    + 4  # binlog_pos_info_size
-                )  # encoded_data_size
-
-                prelude = (
-                    b""
-                    + struct.pack("<i", header_size + encoded_data_size)
-                    + struct.pack("!B", COM_BINLOG_DUMP_GTID)
-                )
+                payload = struct.pack("!B", COM_BINLOG_DUMP_GTID)
 
                 flags = 0
                 if not self._blocking:
@@ -252,23 +242,23 @@ class BinLogStream:
                 # binlog_flags (2 bytes)
                 # see:
                 #  https://dev.mysql.com/doc/internals/en/com-binlog-dump-gtid.html
-                prelude += struct.pack("<H", flags)
+                payload += struct.pack("<H", flags)
 
                 # server_id (4 bytes)
-                prelude += struct.pack("<I", self._server_id)
+                payload += struct.pack("<I", self._server_id)
                 # binlog_name_info_size (4 bytes)
-                prelude += struct.pack("<I", 3)
+                payload += struct.pack("<I", 3)
                 # empty_binlog_name (4 bytes)
-                prelude += b"\0\0\0"
+                payload += b"\0\0\0"
                 # binlog_pos_info (8 bytes)
-                prelude += struct.pack("<Q", 4)
+                payload += struct.pack("<Q", 4)
 
                 # encoded_data_size (4 bytes)
-                prelude += struct.pack("<I", gtid_set.encoded_length)
+                payload += struct.pack("<I", gtid_set.encoded_length)
                 # encoded_data
-                prelude += gtid_set.encoded()
-        self._connection._write_bytes(prelude)
-        self._connection._next_seq_id = 1
+                payload += gtid_set.encoded()
+        self._connection._next_seq_id = 0
+        self._connection.write_packet(payload)
         self._connected = True
 
     async def close(self):
@@ -293,6 +283,7 @@ class BinLogStream:
             return
 
         if not pkt.is_ok_packet():
+            await self.close()
             return
 
         binlog_event = BinLogPacket(
@@ -369,8 +360,9 @@ class BinLogStream:
     async def __anext__(self):
         if not self._connected:
             await self._connect()
-        ret = await self._read()
-        while ret is None:
+        while True:
             ret = await self._read()
-            continue
-        return ret
+            if ret is not None:
+                return ret
+            if not self._connected:
+                raise StopAsyncIteration

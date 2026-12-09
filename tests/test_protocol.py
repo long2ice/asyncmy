@@ -161,7 +161,7 @@ def test_cached_binary_result_rows_status_and_sequence_wrap(deprecate_eof, count
         len(prefix) + len(wire),
         (254 + len(metadata) + count + 1) % 256,
         tuple((i - 123,) for i in range(count)),
-        10 if deprecate_eof else 0,
+        10,
         3,
         8,
     )
@@ -491,8 +491,8 @@ def test_format_executemany_batches_matches_legacy_and_splits():
     assert len(batches) == 1
     sql = batches[0].decode("utf8")
     assert "'a\\'b\\\"c\\\\d\\0\\n\\r\\Z中'" in sql
-    assert "_binary'raw\\0\\'\\\\x'" in sql
-    assert "_binary'ba\\''" in sql
+    assert "_binary X'72617700275c78'" in sql
+    assert "_binary X'626127'" in sql
     assert "'2024-01-02 03:04:05.000067'" in sql
     assert "'2024-01-02 03:04:05'" in sql
     assert "'-47:59:56.543211'" in sql
@@ -510,11 +510,21 @@ def test_format_executemany_batches_matches_legacy_and_splits():
     assert all(b.startswith(b"INSERT INTO t VALUES ") for b in split)
     assert all(b.endswith(b" ON DUPLICATE KEY UPDATE x=1") for b in split)
 
-    # NO_BACKSLASH_ESCAPES doubles single quotes for str.
+    # NO_BACKSLASH_ESCAPES doubles single quotes for str and uses hex for bytes/bytearray.
     nbe = _format_executemany_batches(
-        b"INSERT INTO t VALUES ", "(%s)", b"", [("a'\\b",)], 1024, "utf8", True
+        b"INSERT INTO t VALUES ",
+        "(%s, %s, %s)",
+        b"",
+        [("a'\\b", b"", bytearray(b"\x81'"))],
+        1024,
+        "utf8",
+        True,
     )
-    assert nbe == [b"INSERT INTO t VALUES ('a''\\b')"]
+    assert nbe == [b"INSERT INTO t VALUES ('a''\\b', _binary X'', _binary X'8127')"]
+
+    # Lone surrogates must fail strict UTF-8 encoding rather than smuggling raw bytes.
+    with pytest.raises(UnicodeEncodeError):
+        _format_executemany_batches(b"I ", "(%s)", b"", [("\udc81'",)], 1024, "utf8", False)
 
     # Unsupported templates / encodings / inf / nan fall back or raise properly.
     assert (

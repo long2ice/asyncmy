@@ -658,7 +658,8 @@ async def test_scalar_transport_order_and_tls(mode):
     if sys.platform == "win32" and mode == "plain":
         pytest.skip("POSIX socket fast path")
     try:
-        conn = await asyncmy.connect(stmt_cache_size=8, ssl=mode == "tls", **connection_kwargs)
+        ssl_opt = {"verify_mode": False} if mode == "tls" else False
+        conn = await asyncmy.connect(stmt_cache_size=8, ssl=ssl_opt, **connection_kwargs)
     except asyncmy.errors.OperationalError:
         if mode == "tls":
             pytest.skip("server does not accept TLS connections")
