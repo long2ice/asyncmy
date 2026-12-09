@@ -1,9 +1,76 @@
 # ChangeLog
 
-## 0.2
+## 0.3
 
-### 0.2.19
+### 0.3.0
 
+#### Security
+
+- Fix SQL injection on legacy multibyte charsets (`gbk`, `gb18030`, `big5`, `sjis`, `cp932`)
+  caused by `surrogateescape` query encoding turning lone surrogates (such as `\udc81`) into raw
+  lead bytes. All text query encoding (`Connection.query()`, `_execute_text_cursor()`,
+  `Cursor._do_execute_many()`, `_format_executemany_batches()`) now encodes strictly and raises
+  `UnicodeEncodeError` on lone surrogates. Thanks to Tomás Perestrelo (@thicccat688) for
+  reporting this vulnerability.
+- Serialize `bytes` and `bytearray` parameters as hexadecimal `_binary X'...'` literals
+  (aligned with PyMySQL 1.2.1+), closing the matching multibyte and `NO_BACKSLASH_ESCAPES`
+  injection paths for binary parameters.
+- Escape `U+00A5` (`¥`, encoded to single byte `0x5C` by Python's `sjis` and `ujis` codecs) as
+  `\\` on `sjis`/`ujis` connections so valid Unicode strings cannot escape following quotes.
+- Propagate `NO_BACKSLASH_ESCAPES` to sequence elements (`tuple`, `list`, `set`, `frozenset`)
+  and fallback objects, allow non-tuple iterables in `escape_sequence()`, and respect custom
+  `str`/`bytes` encoders in `mapping`.
+- Track `MySQLResult._has_server_status` across both OK and legacy EOF packets so transitions to
+  `server_status == 0` (such as clearing `NO_BACKSLASH_ESCAPES` when `autocommit=False`) clear
+  stale status flags instead of leaving quoting mode out of sync.
+- Backtick-quote `Cursor.callproc()` procedure names and user variables, validate `sql_mode`
+  against an allowlist, and parameterize `BinLogStream` `slave_uuid`.
+- Reject non-finite text `float` values (`inf`, `-inf`, `nan`) and non-finite or excessive-exponent
+  `Decimal` values (`abs(adjusted()) > 1000`) with `ProgrammingError`.
+- Add bounds and unsigned-length overflow checks across `MysqlPacket`, text/dict/binary row
+  parsers, public buffer helpers, error packets, and server handshake parsing; free heap-allocated
+  column specs on error.
+- Keep `ssl.create_default_context()` certificate and hostname verification enabled by default
+  for `ssl=True` and `ssl={}`, support `ssl.VerifyMode`, reject invalid `verify_mode` values,
+  add `connect_timeout` and socket cleanup to STARTTLS upgrades, and stop `ssl={}` from silently
+  connecting in plaintext.
+- Refuse `mysql_clear_password` and `dialog` automatic password prompts over insecure channels;
+  require `enable_cleartext_plugin=True` over TLS/TCP (Unix sockets unaffected) and cap `dialog`
+  authentication at 16 round-trips.
+- Preserve caller-pinned `server_public_key` during `sha256_password` auth, require
+  `allow_public_key_retrieval=True` to fetch unauthenticated RSA public keys over plaintext,
+  validate RSA key type/size (`>= 1024` bits) and non-empty salts, strip trailing salt NUL bytes,
+  and return the final packet in `caching_sha2_password_auth()`.
+- Restrict `LOAD DATA`/`LOAD XML LOCAL INFILE` responses to filenames present in the active
+  query, close on unexpected requests, require regular files via `O_NONBLOCK` + `fstat()`, read
+  chunks via executor, and reject `max_allowed_packet <= 0`.
+- Split payloads at `MAX_PACKET_LEN` (`0xFFFFFF`) in `Connection.write_packet()`, route binlog
+  dump packets through `write_packet()` with UTF-8 byte lengths, truncate `ReportSlave` fields
+  consistently before computing packet length, cap receive buffer and multi-packet reassembly size,
+  close abruptly on read timeout, and guard replication EOF termination, row forward progress,
+  varint length (`<= 5` bytes), and JSONB nesting depth (`<= 100`).
+
+#### Breaking Changes
+
+- **`allow_public_key_retrieval` now defaults to `False`:** plaintext TCP connections to MySQL
+  8.0+/9.x (`caching_sha2_password` / `sha256_password`) whose auth cache is cold now raise
+  `OperationalError(2061)` unless TLS is enabled (`ssl=True`), `server_public_key` is pinned, or
+  `allow_public_key_retrieval=True` is passed explicitly.
+- **`ssl=True` and `ssl={}` now verify certificates and hostnames by default:** connecting to
+  servers with self-signed certificates without `ca` now raises `SSLCertVerificationError`; pass
+  `ca` or explicitly opt out with `ssl={"verify_mode": False}`. `ssl={}` now enables TLS instead
+  of silently falling back to plaintext.
+- **`enable_cleartext_plugin` now defaults to `False`:** TCP connections using
+  `mysql_clear_password` or `dialog` password prompts now require `enable_cleartext_plugin=True`
+  (over TLS).
+- Lone surrogates in SQL/string parameters now raise `UnicodeEncodeError`, `bytes`/`bytearray`
+  escape to `_binary X'...'`, `sql_mode` rejects non-identifier expressions, `local_infile=True`
+  rejects unexpected paths and non-regular files, and `BinLogStream` raises `StopAsyncIteration`
+  on EOF instead of reconnecting in an infinite loop.
+
+#### Other Changes (includes 0.2.19-rc1 / 0.2.19-rc2)
+
+- Fix `Connection.set_charset()` accessing nonexistent `._encoding` attribute instead of `.encoding`.
 - Fix `CLIENT_DEPRECATE_EOF` result-set termination misidentifying text-protocol rows whose
   first column is >= 16 MiB (which also begin with a `0xFE` 8-byte length prefix) as the
   terminating OK packet, which dropped rows and left the connection out of sync (#172).
@@ -18,6 +85,8 @@
 - Add a C-level batch SQL serializer for positional `INSERT`/`REPLACE` `executemany()` calls
   and cache `asyncio.Condition._lock` on `Pool` for faster uncontended checkouts.
 - Refresh the Python-driver and 72-round cross-language benchmark results and charts.
+
+## 0.2
 
 ### 0.2.18
 
