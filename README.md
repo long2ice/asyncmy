@@ -1,7 +1,7 @@
 # asyncmy — The fastest asyncio MySQL/MariaDB driver
 
 [![PyPI](https://img.shields.io/pypi/v/asyncmy.svg)](https://pypi.org/pypi/asyncmy)
-[![License](https://img.shields.io/github/license/long2ice/asyncmy)](https://github.com/long2ice/asyncmy)
+[![License: MITNC-1.0](https://img.shields.io/badge/License-MITNC--1.0-red.svg)](https://github.com/long2ice/asyncmy/blob/dev/LICENSE)
 [![CI](https://github.com/long2ice/asyncmy/actions/workflows/ci.yml/badge.svg)](https://github.com/long2ice/asyncmy/actions/workflows/ci.yml)
 [![Release](https://github.com/long2ice/asyncmy/actions/workflows/pypi.yml/badge.svg)](https://github.com/long2ice/asyncmy/actions/workflows/pypi.yml)
 
@@ -368,4 +368,4 @@ asyncmy builds on these projects:
 
 ## License
 
-[Apache-2.0](./LICENSE)
+[MITNC-1.0](./LICENSE)

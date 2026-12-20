@@ -224,4 +224,4 @@ publishing new results.
 
 ## License
 
-[Apache-2.0](../LICENSE)
+[MITNC-1.0](../LICENSE)
