@@ -2,6 +2,18 @@
 
 ## 0.3
 
+### 0.3.1
+
+- Fix `OverflowError: value too large to convert to int` (and silent `-1` wraparound for
+  non-`VAR_STRING` `uint32` lengths > `INT_MAX`) in `FieldDescriptorPacket.get_column_length()`
+  and `FieldDescriptorPacket.description()` by using 64-bit `long long` instead of 32-bit `int`
+  (#174).
+- Close the connection when a client-side exception aborts mid-result-set reading or a packet
+  sequence mismatch occurs, preventing unread packets from leaving pooled connections out of
+  sync for subsequent commands (while keeping connections open on valid server ERR packets)
+  (#174).
+- Add Linux `riscv64` wheel builds (#173) and update the license to MITNC-1.1.
+
 ### 0.3.0
 
 #### Security
