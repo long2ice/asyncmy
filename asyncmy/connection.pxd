@@ -25,6 +25,7 @@ cdef class _ConnectionState:
         public int server_status, _echo, _write_fd
         public object _write_transport
         public bint _connected, _deprecate_eof, _default_encoders
+        bint _last_error_from_server
 
 
 cdef class MySQLResult:

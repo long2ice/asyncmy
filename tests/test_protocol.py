@@ -535,3 +535,50 @@ def test_format_executemany_batches_matches_legacy_and_splits():
         _format_executemany_batches(b"I ", "(%s)", b"", [(float("inf"),)], 1024, "utf8", False)
     with pytest.raises(ProgrammingError):
         _format_executemany_batches(b"I ", "(%s)", b"", [(float("nan"),)], 1024, "utf8", False)
+
+
+def _field_descriptor_payload(
+    name: bytes, field_type: int, charsetnr: int, length: int, flags: int = 0, scale: int = 0
+) -> bytes:
+    def lenenc(value: bytes) -> bytes:
+        return bytes([len(value)]) + value
+
+    return (
+        lenenc(b"def")
+        + lenenc(b"db")
+        + lenenc(b"tbl")
+        + lenenc(b"tbl")
+        + lenenc(name)
+        + lenenc(name)
+        + b"\x0c"
+        + charsetnr.to_bytes(2, "little")
+        + length.to_bytes(4, "little")
+        + bytes([field_type])
+        + flags.to_bytes(2, "little")
+        + bytes([scale])
+        + b"\x00\x00"
+    )
+
+
+@pytest.mark.parametrize(
+    ("field_type", "charsetnr", "length", "expected_length"),
+    [
+        (253, 45, 0xFFFFFFFF, 0xFFFFFFFF),  # VAR_STRING utf8mb4_general_ci (> INT_MAX)
+        (253, 45, 0x80000000, 0x80000000),  # VAR_STRING utf8mb4_general_ci (INT_MAX + 1)
+        (253, 63, 0xFFFFFFFF, 0xFFFFFFFF),  # VAR_STRING binary
+        (253, 33, 0xFFFFFFFF, 0xFFFFFFFF // 3),  # VAR_STRING utf8_general_ci (mb_len=3)
+        (253, 88, 0xFFFFFFFF, 0xFFFFFFFF // 2),  # VAR_STRING sjis_bin (mb_len=2)
+        (253, 33, 300, 100),  # VAR_STRING utf8_general_ci normal length
+        (251, 45, 0xFFFFFFFF, 0xFFFFFFFF),  # LONG_BLOB (previously wrapped to -1)
+    ],
+)
+def test_field_descriptor_column_length_no_int32_overflow(
+    field_type, charsetnr, length, expected_length
+):
+    from asyncmy.protocol import FieldDescriptorPacket
+
+    payload = _field_descriptor_payload(b"body", field_type, charsetnr, length)
+    field = FieldDescriptorPacket(payload, "utf8")
+    assert field.length == length
+    desc = field.description()
+    assert desc == ("body", field_type, None, expected_length, expected_length, 0, True)

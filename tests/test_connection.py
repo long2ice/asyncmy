@@ -185,11 +185,13 @@ async def test_packet_read_from_multiple_tls_records(consumed_prefix):
 async def test_packet_reader_checks_sequence_number(sequence):
     conn = Connection()
     conn._proto = _MySQLProtocol(asyncio.get_running_loop())
+    conn._connected = True
     conn._next_seq_id = 1
     _feed_protocol(conn._proto, b"\x01\x00\x00" + bytes([sequence]) + b"x")
     error = OperationalError if sequence == 0 else InternalError
     with pytest.raises(error):
         await conn.read_packet()
+    assert not conn.connected
 
 
 @pytest.mark.asyncio
@@ -733,3 +735,249 @@ async def test_strict_query_encoding_rejects_surrogates(charset, bad_value):
             1024,
             conn._encoding,
         )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("mode", ["buffered", "binary", "unbuffered"])
+async def test_var_string_uint32_max_length_result_stays_in_sync(mode):
+    from asyncmy.connection import MySQLResult
+    from asyncmy.constants.FIELD_TYPE import VAR_STRING
+
+    conn = Connection()
+    proto = _MySQLProtocol(asyncio.get_running_loop())
+    conn._proto = proto
+    conn._connected = True
+    conn._next_seq_id = 1
+    conn._deprecate_eof = True
+
+    row_payload = b"\x00\x00\x05hello" if mode == "binary" else b"\x05hello"
+    eof_ok = b"\xfe\x00\x00\x02\x00\x00\x00"
+    payloads = [
+        b"\x01",
+        _column_def_packet(b"body", VAR_STRING, 45),
+        row_payload,
+        eof_ok,
+    ]
+    wire = bytearray()
+    seq = 1
+    for payload in payloads:
+        part, seq = _wire_split_packet(payload, seq)
+        wire.extend(part)
+    next_stmt_packet = b"\x02\x00\x00\x01ok"
+    _feed_protocol(proto, bytes(wire) + next_stmt_packet)
+
+    result = MySQLResult(conn)
+    if mode == "buffered":
+        await result.read()
+        assert result.rows == (("hello",),)
+    elif mode == "binary":
+        await result.read_binary()
+        assert result.rows == (("hello",),)
+    else:
+        await result.init_unbuffered_query()
+        assert await result._read_rowdata_packet_unbuffered() == ("hello",)
+        assert await result._read_rowdata_packet_unbuffered() is None
+        assert not result.unbuffered_active
+
+    assert result.description == (("body", VAR_STRING, None, 0xFFFFFFFF, 0xFFFFFFFF, 0, True),)
+    assert conn.connected
+    conn._next_seq_id = 1
+    assert (await conn.read_packet()).get_all_data() == b"ok"
+    assert proto.pos == proto.length
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("mode", ["buffered", "binary", "unbuffered"])
+async def test_mid_result_client_error_closes_connection_instead_of_desync(mode):
+    from asyncmy.connection import MySQLResult
+    from asyncmy.constants.FIELD_TYPE import VAR_STRING
+
+    conn = Connection()
+    proto = _MySQLProtocol(asyncio.get_running_loop())
+    conn._proto = proto
+    conn._connected = True
+    conn._next_seq_id = 1
+    conn._deprecate_eof = True
+
+    # Two columns declared, second column descriptor is truncated/malformed,
+    # followed by unread row and EOF packets still buffered on the wire.
+    payloads = [
+        b"\x02",
+        _column_def_packet(b"c1", VAR_STRING, 45),
+        b"\x03def",  # truncated column descriptor
+        b"\x01a\x01b",
+        b"\xfe\x00\x00\x02\x00\x00\x00",
+    ]
+    wire = bytearray()
+    seq = 1
+    for payload in payloads:
+        part, seq = _wire_split_packet(payload, seq)
+        wire.extend(part)
+    _feed_protocol(proto, bytes(wire))
+
+    result = MySQLResult(conn)
+    with pytest.raises(InternalError):
+        if mode == "buffered":
+            await result.read()
+        elif mode == "binary":
+            await result.read_binary()
+        else:
+            await result.init_unbuffered_query()
+
+    assert not conn.connected
+    assert not result.unbuffered_active
+    # Subsequent rollback fails cleanly with InterfaceError rather than
+    # reading stale packets and raising "Packet sequence number wrong".
+    with pytest.raises(InterfaceError, match="Not connected"):
+        await conn.rollback()
+
+
+@pytest.mark.asyncio
+async def test_row_converter_error_closes_connection():
+    from asyncmy.connection import MySQLResult
+    from asyncmy.constants.FIELD_TYPE import LONG
+
+    def bad_int(_value):
+        raise ValueError("converter boom")
+
+    conn = Connection(conv={LONG: bad_int})
+    proto = _MySQLProtocol(asyncio.get_running_loop())
+    conn._proto = proto
+    conn._connected = True
+    conn._next_seq_id = 1
+    conn._deprecate_eof = True
+
+    payloads = [
+        b"\x01",
+        _column_def_packet(b"id", LONG, 63),
+        b"\x011",
+        b"\x012",
+        b"\xfe\x00\x00\x02\x00\x00\x00",
+    ]
+    wire = bytearray()
+    seq = 1
+    for payload in payloads:
+        part, seq = _wire_split_packet(payload, seq)
+        wire.extend(part)
+    _feed_protocol(proto, bytes(wire))
+
+    result = MySQLResult(conn)
+    with pytest.raises(ValueError, match="converter boom"):
+        await result.read()
+
+    assert not conn.connected
+
+
+@pytest.mark.asyncio
+async def test_mid_result_server_err_packet_keeps_connection_in_sync():
+    from asyncmy.connection import MySQLResult
+    from asyncmy.constants.FIELD_TYPE import VAR_STRING
+
+    conn = Connection()
+    proto = _MySQLProtocol(asyncio.get_running_loop())
+    conn._proto = proto
+    conn._connected = True
+    conn._next_seq_id = 1
+    conn._deprecate_eof = True
+
+    err_packet = b"\xff" + (1317).to_bytes(2, "little") + b"#70100Query execution was interrupted"
+    payloads = [
+        b"\x01",
+        _column_def_packet(b"v", VAR_STRING, 45),
+        b"\x02ok",
+        err_packet,
+    ]
+    wire = bytearray()
+    seq = 1
+    for payload in payloads:
+        part, seq = _wire_split_packet(payload, seq)
+        wire.extend(part)
+    next_stmt_packet = b"\x07\x00\x00\x01\x00\x00\x00\x02\x00\x00\x00"
+    _feed_protocol(proto, bytes(wire) + next_stmt_packet)
+
+    result = MySQLResult(conn)
+    with pytest.raises(OperationalError) as exc_info:
+        await result.read()
+    assert exc_info.value.args[0] == 1317
+    assert conn.connected
+    conn._next_seq_id = 1
+    assert (await conn.read_packet()).is_ok_packet()
+    assert proto.pos == proto.length
+
+
+@pytest.mark.asyncio
+async def test_cached_fastpath_converter_error_closes_connection():
+    from asyncmy.connection import MySQLResult, PreparedStatement
+    from asyncmy.constants.FIELD_TYPE import VAR_STRING
+
+    def bad_str(_value):
+        raise ValueError("cached converter boom")
+
+    # Binary cached metadata fast path in MySQLResult.read_binary(stmt)
+    conn = Connection()
+    proto = _MySQLProtocol(asyncio.get_running_loop())
+    conn._proto = proto
+    conn._connected = True
+    conn._next_seq_id = 1
+    conn._deprecate_eof = True
+
+    col_def = _column_def_packet(b"v", VAR_STRING, 45)
+    stmt = PreparedStatement(conn, 1, 0)
+    stmt._meta = (
+        1,
+        [],
+        [(0, None, bad_str)],
+        ((0, None, bad_str),),
+        ((VAR_STRING, False, 0, None, bad_str),),
+        (("v", VAR_STRING, None, 0xFFFFFFFF, 0xFFFFFFFF, 0, True),),
+        (col_def,),
+    )
+    payloads = [
+        b"\x01",
+        col_def,
+        b"\x00\x00\x03abc",
+        b"\xfe\x00\x00\x02\x00\x00\x00",
+    ]
+    wire = bytearray()
+    seq = 1
+    for payload in payloads:
+        part, seq = _wire_split_packet(payload, seq)
+        wire.extend(part)
+    _feed_protocol(proto, bytes(wire))
+
+    result = MySQLResult(conn)
+    with pytest.raises(ValueError, match="cached converter boom"):
+        await result.read_binary(stmt)
+    assert not conn.connected
+
+
+@pytest.mark.asyncio
+async def test_longtext_utf8mb4_union_all_description(connection):
+    async with connection.cursor() as cursor:
+        await cursor.execute(
+            "CREATE TEMPORARY TABLE test.longtext_union_a "
+            "(id INT, body LONGTEXT CHARACTER SET utf8mb4 COLLATE utf8mb4_general_ci)"
+        )
+        await cursor.execute(
+            "CREATE TEMPORARY TABLE test.longtext_union_b "
+            "(id INT, body LONGTEXT CHARACTER SET utf8mb4 COLLATE utf8mb4_general_ci)"
+        )
+        try:
+            await cursor.execute("INSERT INTO test.longtext_union_a VALUES (1, 'a')")
+            await cursor.execute("INSERT INTO test.longtext_union_b VALUES (2, 'b')")
+            await cursor.execute(
+                "SELECT id, body FROM test.longtext_union_a "
+                "UNION ALL "
+                "SELECT id, body FROM test.longtext_union_b"
+            )
+            rows = await cursor.fetchall()
+            assert rows == ((1, "a"), (2, "b"))
+            assert cursor.description is not None
+            assert cursor.description[1][3] > 0
+            assert cursor.description[1][4] > 0
+
+            await cursor.execute("SELECT 1")
+            assert await cursor.fetchone() == (1,)
+        finally:
+            await cursor.execute("DROP TEMPORARY TABLE IF EXISTS test.longtext_union_a")
+            await cursor.execute("DROP TEMPORARY TABLE IF EXISTS test.longtext_union_b")

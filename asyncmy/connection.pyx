@@ -1062,16 +1062,20 @@ class Connection(_ConnectionState):
                     except asyncio.CancelledError:
                         self._close_on_cancel()
                         raise
-            complete = _parse_text_response_from_buffer(
-                proto.buffer,
-                proto.pos,
-                proto.length,
-                self._next_seq_id,
-                self._deprecate_eof,
-                self._last_text_meta,
-                self._text_meta_cache,
-                as_dicts,
-            )
+            try:
+                complete = _parse_text_response_from_buffer(
+                    proto.buffer,
+                    proto.pos,
+                    proto.length,
+                    self._next_seq_id,
+                    self._deprecate_eof,
+                    self._last_text_meta,
+                    self._text_meta_cache,
+                    as_dicts,
+                )
+            except BaseException:
+                self.close()
+                raise
             if complete is not None and not complete[4] and not complete[5]:
                 proto.pos = complete[0]
                 self._next_seq_id = complete[1]
@@ -1109,18 +1113,26 @@ class Connection(_ConnectionState):
         # COM_STMT_PREPARE response:
         # https://dev.mysql.com/doc/dev/mysql-server/latest/page_protocol_com_stmt_prepare.html
         pkt = await self.read_packet()
-        pkt.read_uint8()  # status: 0x00
-        statement_id = pkt.read_uint32()
-        num_columns = pkt.read_uint16()
-        num_params = pkt.read_uint16()
-        for _ in range(num_params):
-            await self.read_packet()  # parameter definitions (unused)
-        if num_params and not self._deprecate_eof:
-            await self.read_packet()  # EOF
-        for _ in range(num_columns):
-            await self.read_packet()  # column definitions (re-read on execute)
-        if num_columns and not self._deprecate_eof:
-            await self.read_packet()  # EOF
+        self._last_error_from_server = False
+        try:
+            pkt.read_uint8()  # status: 0x00
+            statement_id = pkt.read_uint32()
+            num_columns = pkt.read_uint16()
+            num_params = pkt.read_uint16()
+            for _ in range(num_params):
+                await self.read_packet()  # parameter definitions (unused)
+            if num_params and not self._deprecate_eof:
+                await self.read_packet()  # EOF
+            for _ in range(num_columns):
+                await self.read_packet()  # column definitions (re-read on execute)
+            if num_columns and not self._deprecate_eof:
+                await self.read_packet()  # EOF
+        except BaseException:
+            if self._last_error_from_server:
+                self._last_error_from_server = False
+            else:
+                self.close()
+            raise
         return PreparedStatement(self, statement_id, num_params)
 
     @cython.locals(self=_ConnectionState)
@@ -1447,6 +1459,7 @@ class Connection(_ConnectionState):
         cdef Py_ssize_t pos, bytes_to_read, total_len = 0
         cdef Py_ssize_t max_recv = MAX_RECV_PACKET_LEN
         cdef unsigned int packet_number
+        self._last_error_from_server = False
         if self._max_allowed_packet > max_recv:
             max_recv = self._max_allowed_packet
         buff = None
@@ -1460,6 +1473,7 @@ class Connection(_ConnectionState):
             pos += 4
             proto.pos = pos
             if packet_number != self._next_seq_id:
+                self.close()
                 if packet_number == 0:
                     # MariaDB sends error packet with seqno==0 when shutdown
                     raise errors.OperationalError(
@@ -1500,6 +1514,8 @@ class Connection(_ConnectionState):
         if packet.is_error_packet():
             if self._result is not None and self._result.unbuffered_active:
                 self._result.unbuffered_active = False
+            if len(recv_data) >= 3:
+                self._last_error_from_server = True
             packet.raise_for_error()
         return packet
 
@@ -2193,10 +2209,14 @@ class PreparedStatement(_PreparedState):
                     except asyncio.CancelledError:
                         conn._close_on_cancel()
                         raise
-            complete = _parse_cached_binary_response(
-                proto.buffer, proto.pos, proto.length, conn._next_seq_id,
-                meta[0], meta[4], conn._deprecate_eof, meta[6],
-            )
+            try:
+                complete = _parse_cached_binary_response(
+                    proto.buffer, proto.pos, proto.length, conn._next_seq_id,
+                    meta[0], meta[4], conn._deprecate_eof, meta[6],
+                )
+            except BaseException:
+                conn.close()
+                raise
             if complete is not None:
                 proto.pos = complete[0]
                 conn._next_seq_id = complete[1]
@@ -2341,17 +2361,21 @@ cdef class MySQLResult:
         """Read a COM_STMT_EXECUTE response (binary protocol result set)."""
         cdef _ProtocolState proto
         cdef tuple complete
+        cdef _ConnectionState conn = self.connection
         try:
             meta = stmt._meta if stmt is not None else None
             if meta is not None:
-                conn = self.connection
                 proto = _get_protocol_state(conn)
                 if proto.length - proto.pos < 4:
                     await conn._fill_buffer(4)
-                complete = _parse_cached_binary_response(
-                    proto.buffer, proto.pos, proto.length, conn._next_seq_id,
-                    meta[0], meta[4], self._deprecate_eof, meta[6],
-                )
+                try:
+                    complete = _parse_cached_binary_response(
+                        proto.buffer, proto.pos, proto.length, conn._next_seq_id,
+                        meta[0], meta[4], self._deprecate_eof, meta[6],
+                    )
+                except BaseException:
+                    conn.close()
+                    raise
                 if complete is not None:
                     proto.pos = complete[0]
                     conn._next_seq_id = complete[1]
@@ -2367,23 +2391,31 @@ cdef class MySQLResult:
                     self.warning_count = complete[4]
                     self.has_next = complete[5]
                     return
-            first_packet = await self.connection.read_packet()
+            first_packet = await conn.read_packet()
             if first_packet.is_ok_packet():
                 self._read_ok_packet(first_packet)
             else:
-                self.field_count = first_packet.read_length_encoded_integer()
-                await self._get_descriptions()
-                if stmt is not None:
-                    stmt._meta = (
-                        self.field_count,
-                        self.fields,
-                        self.converters,
-                        self._row_converters,
-                        self._binary_colspecs,
-                        self.description,
-                        tuple(field.get_all_data() for field in self.fields),
-                    )
-                await self._read_binary_rowdata_packet()
+                conn._last_error_from_server = False
+                try:
+                    self.field_count = first_packet.read_length_encoded_integer()
+                    await self._get_descriptions()
+                    if stmt is not None:
+                        stmt._meta = (
+                            self.field_count,
+                            self.fields,
+                            self.converters,
+                            self._row_converters,
+                            self._binary_colspecs,
+                            self.description,
+                            tuple(field.get_all_data() for field in self.fields),
+                        )
+                    await self._read_binary_rowdata_packet()
+                except BaseException:
+                    if conn._last_error_from_server:
+                        conn._last_error_from_server = False
+                    elif self.connection is not None:
+                        conn.close()
+                    raise
         finally:
             self.connection = None
 
@@ -2476,8 +2508,9 @@ cdef class MySQLResult:
         :raise OperationalError: If the connection to the MySQL server is lost.
         :raise InternalError:
         """
+        cdef _ConnectionState conn = self.connection
         self.unbuffered_active = True
-        first_packet = await self.connection.read_packet()
+        first_packet = await conn.read_packet()
 
         if first_packet.is_ok_packet():
             self._read_ok_packet(first_packet)
@@ -2488,8 +2521,18 @@ cdef class MySQLResult:
             self.unbuffered_active = False
             self.connection = None
         else:
-            self.field_count = first_packet.read_length_encoded_integer()
-            await self._get_descriptions(False)
+            conn._last_error_from_server = False
+            try:
+                self.field_count = first_packet.read_length_encoded_integer()
+                await self._get_descriptions(False)
+            except BaseException:
+                self.unbuffered_active = False
+                self.connection = None
+                if conn._last_error_from_server:
+                    conn._last_error_from_server = False
+                else:
+                    conn.close()
+                raise
 
             # Apparently, MySQLdb picks this number because it's the maximum
             # value of a 64bit unsigned integer. Since we're emulating MySQLdb,
@@ -2567,9 +2610,18 @@ cdef class MySQLResult:
         return True
 
     async def _read_result_packet(self, first_packet, bint as_dicts=False):
-        self.field_count = first_packet.read_length_encoded_integer()
-        await self._get_descriptions(False)
-        await self._read_rowdata_packet(as_dicts)
+        cdef _ConnectionState conn = self.connection
+        conn._last_error_from_server = False
+        try:
+            self.field_count = first_packet.read_length_encoded_integer()
+            await self._get_descriptions(False)
+            await self._read_rowdata_packet(as_dicts)
+        except BaseException:
+            if conn._last_error_from_server:
+                conn._last_error_from_server = False
+            elif self.connection is not None:
+                conn.close()
+            raise
 
     async def _read_rowdata_packet_unbuffered(self):
         # Check if in an active query

@@ -2031,7 +2031,7 @@ cdef class FieldDescriptorPacket(MysqlPacket):
 
     cpdef description(self):
         """Provides a 7-item tuple compatible with the Python PEP249 DB Spec."""
-        cdef int column_length = self.get_column_length()
+        cdef long long column_length = self.get_column_length()
         return (
             self.name,
             self.type_code,
@@ -2042,7 +2042,8 @@ cdef class FieldDescriptorPacket(MysqlPacket):
             self.flags % 2 == 0,
         )
 
-    cdef int get_column_length(self):
+    cdef long long get_column_length(self):
+        cdef long long mb_len
         if self.type_code == VAR_STRING:
             mb_len = MB_LENGTH.get(self.charsetnr, 1)
             return self.length // mb_len
