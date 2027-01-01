@@ -530,6 +530,41 @@ def _wire_split_packet(payload: bytes, seq: int) -> tuple[bytes, int]:
     return b"".join(chunks), seq
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("boundary", [0xFFFFFF, 2 * 0xFFFFFF])
+@pytest.mark.parametrize("delta", [-1, 0, 1])
+async def test_execute_command_packet_boundaries(boundary, delta):
+    from asyncmy.constants.COMMAND import COM_QUERY
+
+    conn = Connection()
+    conn._connected = True
+    writes = []
+    conn._write_bytes = writes.append
+
+    # The command byte counts toward the first packet's payload size.
+    sql = b"x" * (boundary + delta - 1)
+    await conn._execute_command(COM_QUERY, sql)
+    wire, next_seq = _wire_split_packet(bytes([COM_QUERY]) + sql, 0)
+    assert conn._next_seq_id == next_seq
+    assert b"".join(writes) == wire
+
+
+@pytest.mark.asyncio
+async def test_large_text_query_and_rollback():
+    from asyncmy import connect
+
+    size = 40_000_000
+    async with connect(**{**connection_kwargs, "echo": False}) as conn, conn.cursor() as cursor:
+        await cursor.execute("SELECT @@max_allowed_packet")
+        if (await cursor.fetchone())[0] < size + 1024:
+            pytest.skip("max_allowed_packet too small for a 40 MB query")
+        await cursor.execute("SELECT LENGTH('" + "x" * size + "')")
+        assert await cursor.fetchone() == (size,)
+        await conn.rollback()
+        await cursor.execute("SELECT 1")
+        assert await cursor.fetchone() == (1,)
+
+
 def _column_def_packet(name: bytes, field_type: int, charsetnr: int) -> bytes:
     def lenenc(value: bytes) -> bytes:
         return bytes([len(value)]) + value

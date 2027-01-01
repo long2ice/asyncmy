@@ -1626,8 +1626,7 @@ class Connection(_ConnectionState):
 
         packet_size = min(MAX_PACKET_LEN, len(sql) + 1)  # +1 is for command
 
-        # tiny optimization: build first packet manually instead of
-        # calling self..write_packet()
+        # The first packet includes the command byte.
         prelude = iB.pack(packet_size, command)
         chunk = sql[: packet_size - 1]
         if packet_size < 8192:
@@ -1638,16 +1637,10 @@ class Connection(_ConnectionState):
             self._write_bytes(chunk)
         self._next_seq_id = 1
 
-        if packet_size < MAX_PACKET_LEN:
-            return
-
-        sql = sql[packet_size - 1:]
-        while True:
-            packet_size = min(MAX_PACKET_LEN, len(sql))
-            self.write_packet(sql[:packet_size])
-            sql = sql[packet_size:]
-            if not sql and packet_size < MAX_PACKET_LEN:
-                break
+        if packet_size == MAX_PACKET_LEN:
+            # write_packet splits the entire remainder and emits the single
+            # empty terminator required for an exact multiple of MAX_PACKET_LEN.
+            self.write_packet(sql[packet_size - 1:])
 
     @cython.locals(self=_ConnectionState)
     async def _request_authentication(self):
