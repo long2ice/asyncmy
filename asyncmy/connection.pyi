@@ -63,8 +63,10 @@ class Connection:
         once for the whole call rather than per row. Independent of ``echo``:
         setting both logs and calls back.
     :param init_command: Initial SQL statement to run when connection is established.
-    :param connect_timeout: The timeout for connecting to the database in seconds.
-        (default: 10, min: 1, max: 31536000)
+    :param connect_timeout: Total timeout in seconds for opening the socket,
+        receiving the server greeting, negotiating TLS and authenticating.
+        Session initialization and later queries use ``read_timeout``.
+        (default: 10, must be positive, max: 31536000)
     :param ssl: Optional dict of arguments similar to mysql_ssl_set()'s parameters or SSL Context to force SSL
     :param read_default_group: Group to read from in the configuration file.
     :param autocommit: Autocommit mode. None means use server default. (default: False)

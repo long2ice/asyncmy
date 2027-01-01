@@ -6,7 +6,7 @@ import pytest
 
 from asyncmy.connection import Connection
 from asyncmy.connection import _MySQLProtocol  # type: ignore[attr-defined]  # Private protocol helper.
-from asyncmy.constants.CR import CR_SERVER_GONE_ERROR, CR_SERVER_LOST
+from asyncmy.constants.CR import CR_CONN_HOST_ERROR, CR_SERVER_GONE_ERROR, CR_SERVER_LOST
 from asyncmy.errors import InterfaceError, InternalError, OperationalError
 from conftest import connection_kwargs
 
@@ -219,6 +219,45 @@ async def test_closed_stream_is_detected_before_connection_lost_callback(close_t
         assert conn._stream_broken
     finally:
         conn.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("stage", ["greeting", "login", "pool"])
+async def test_connect_timeout_covers_handshake(stage):
+    from asyncmy import connect, create_pool
+    from asyncmy.constants.CLIENT import PROTOCOL_41, SECURE_CONNECTION
+
+    received = asyncio.get_running_loop().create_future()
+
+    async def stall(reader, writer):
+        try:
+            if stage == "login":
+                # Send a protocol v10 greeting, then withhold the login reply.
+                greeting = (
+                    b"\x0a8.0.0\0\x01\0\0\0abcdefgh\0"
+                    + (PROTOCOL_41 | SECURE_CONNECTION).to_bytes(2, "little")
+                    + b"\x2d\x02\0\0\0\0"
+                    + b"\0" * 10
+                    + b"ijklmnopqrst\0"
+                )
+                writer.write(_wire_split_packet(greeting, 0)[0])
+            received.set_result(await reader.read())  # EOF when the client closes
+        finally:
+            writer.close()
+            await writer.wait_closed()
+
+    async with await asyncio.start_server(stall, "127.0.0.1", 0) as server:
+        port = server.sockets[0].getsockname()[1]
+        kwargs = dict(host="127.0.0.1", port=port, user="u", connect_timeout=0.2)
+        attempt = create_pool(minsize=1, **kwargs) if stage == "pool" else connect(**kwargs)
+        with pytest.raises(OperationalError, match="connect timeout") as caught:
+            await asyncio.wait_for(attempt, timeout=3)
+        assert caught.value.args[0] == CR_CONN_HOST_ERROR
+        data = await asyncio.wait_for(received, timeout=3)
+        if stage == "login":
+            assert data[3] == 1  # client sent its handshake response
+        else:
+            assert data == b""
 
 
 @pytest.mark.asyncio

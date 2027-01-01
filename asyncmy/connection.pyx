@@ -469,8 +469,10 @@ class Connection(_ConnectionState):
         once for the whole call rather than per row. Independent of ``echo``:
         setting both logs and calls back.
     :param init_command: Initial SQL statement to run when connection is established.
-    :param connect_timeout: The timeout for connecting to the database in seconds.
-        (default: 10, min: 1, max: 31536000)
+    :param connect_timeout: Total timeout in seconds for opening the socket,
+        receiving the server greeting, negotiating TLS and authenticating.
+        Session initialization and later queries use ``read_timeout``.
+        (default: 10, must be positive, max: 31536000)
     :param ssl: Optional dict of arguments similar to mysql_ssl_set()'s parameters or SSL Context to force SSL
     :param read_default_group: Group to read from in the configuration file.
     :param autocommit: Autocommit mode. None means use server default. (default: False)
@@ -1266,71 +1268,19 @@ class Connection(_ConnectionState):
             self._deprecate_eof = False
             self._mariadb_ext_caps = 0
             self._bulk_supported = False
-            loop = self._loop
             self._tls_established = False
 
             if self._password_creator is not None:
                 await self._refresh_password()
 
-            if self._sock is not None:
-                if self._sock_consumed:
-                    raise errors.OperationalError(
-                        CR_SERVER_LOST,
-                        "Cannot reconnect a connection built from a user-supplied "
-                        "socket; pass a fresh socket to connect(sock=...)",
-                    )
-                self._sock_consumed = True
-                proto = _MySQLProtocol(loop)
-                # With an ssl context the TLS handshake runs now, before any
-                # MySQL bytes, instead of the in-protocol upgrade below: the
-                # peer here is the caller's endpoint, not necessarily a server
-                # that speaks MySQL's STARTTLS dance.
-                self._transport, _ = await asyncio.wait_for(
-                    loop.create_connection(
-                        lambda: proto,
-                        sock=self._sock,
-                        ssl=self._ssl_context,
-                        server_hostname=self._host if self._ssl_context else None,
-                    ),
-                    timeout=self._connect_timeout,
-                )
-                self._proto = proto
-                self.host_info = "socket %s" % (self._sock,)
-                if self._ssl_context is not None:
-                    self._secure = True
-                    self._tls_established = True
-            elif self._unix_socket:
-                proto = _MySQLProtocol(loop)
-                self._transport, _ = await asyncio.wait_for(
-                    loop.create_unix_connection(lambda: proto, self._unix_socket),
-                    timeout=self._connect_timeout, )
-                self._proto = proto
-                self.host_info = "Localhost via UNIX socket"
-                self._secure = True
-            else:
-                while True:
-                    try:
-                        proto = _MySQLProtocol(loop)
-                        self._transport, _ = await asyncio.wait_for(loop.create_connection(
-                            lambda: proto,
-                            self._host,
-                            self._port,
-                        ), timeout=self._connect_timeout)
-                        self._proto = proto
-                        self._set_keep_alive()
-                        break
-                    except (OSError, IOError) as e:
-                        if e.errno == errno.EINTR:
-                            continue
-                        raise
-                self.host_info = "socket %s:%d" % (self._host, self._port)
-            # A caller-supplied socket is left exactly as it was configured.
-            if not self._unix_socket and self._sock is None:
-                self._set_nodelay(True)
-            self._next_seq_id = 0
-
-            await self._get_server_information()
-            await self._request_authentication()
+            # One deadline covers all network round trips through login.
+            try:
+                await asyncio.wait_for(self._connect_and_authenticate(), self._connect_timeout)
+            except asyncio.TimeoutError as e:
+                raise errors.OperationalError(
+                    CR_CONN_HOST_ERROR,
+                    "Can't connect to MySQL server on %r (connect timeout)" % (self._host,),
+                ) from e
 
             self._connected = True
             self._write_fd = -1
@@ -1364,10 +1314,63 @@ class Connection(_ConnectionState):
                 raise errors.OperationalError(
                     CR_CONN_HOST_ERROR, "Can't connect to MySQL server on %r (%s)" % (self._host, e)
                 ) from e
-            # If e is neither DatabaseError or IOError, It's a bug.
-            # But raising AssertionError hides original error.
-            # So just reraise it.
-            raise e
+            raise
+
+    @cython.locals(self=_ConnectionState)
+    async def _connect_and_authenticate(self):
+        loop = self._loop
+        if self._sock is not None:
+            if self._sock_consumed:
+                raise errors.OperationalError(
+                    CR_SERVER_LOST,
+                    "Cannot reconnect a connection built from a user-supplied "
+                    "socket; pass a fresh socket to connect(sock=...)",
+                )
+            self._sock_consumed = True
+            proto = _MySQLProtocol(loop)
+            # With an ssl context the TLS handshake runs now, before any
+            # MySQL bytes, instead of the in-protocol upgrade below: the
+            # peer here is the caller's endpoint, not necessarily a server
+            # that speaks MySQL's STARTTLS dance.
+            self._transport, _ = await loop.create_connection(
+                lambda: proto,
+                sock=self._sock,
+                ssl=self._ssl_context,
+                server_hostname=self._host if self._ssl_context else None,
+            )
+            self._proto = proto
+            self.host_info = "socket %s" % (self._sock,)
+            if self._ssl_context is not None:
+                self._secure = True
+                self._tls_established = True
+        elif self._unix_socket:
+            proto = _MySQLProtocol(loop)
+            self._transport, _ = await loop.create_unix_connection(lambda: proto, self._unix_socket)
+            self._proto = proto
+            self.host_info = "Localhost via UNIX socket"
+            self._secure = True
+        else:
+            while True:
+                try:
+                    proto = _MySQLProtocol(loop)
+                    self._transport, _ = await loop.create_connection(
+                        lambda: proto, self._host, self._port
+                    )
+                    self._proto = proto
+                    self._set_keep_alive()
+                    break
+                except (OSError, IOError) as e:
+                    if e.errno == errno.EINTR:
+                        continue
+                    raise
+            self.host_info = "socket %s:%d" % (self._host, self._port)
+        # A caller-supplied socket is left exactly as it was configured.
+        if not self._unix_socket and self._sock is None:
+            self._set_nodelay(True)
+        self._next_seq_id = 0
+
+        await self._get_server_information()
+        await self._request_authentication()
 
     @cython.locals(self=_ConnectionState)
     def write_packet(self, bytes payload):
@@ -1687,14 +1690,11 @@ class Connection(_ConnectionState):
             # connection not initiate a new one.
             proto = _MySQLProtocol(self._loop)
             try:
-                self._transport, _ = await asyncio.wait_for(
-                    self._loop.create_connection(
-                        lambda: proto,
-                        sock=raw_sock,
-                        ssl=self._ssl_context,
-                        server_hostname=self._host,
-                    ),
-                    timeout=self._connect_timeout,
+                self._transport, _ = await self._loop.create_connection(
+                    lambda: proto,
+                    sock=raw_sock,
+                    ssl=self._ssl_context,
+                    server_hostname=self._host,
                 )
             except BaseException:
                 raw_sock.close()
