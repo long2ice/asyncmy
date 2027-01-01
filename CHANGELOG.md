@@ -4,6 +4,11 @@
 
 ### 0.3.1
 
+- Fix packet sequence errors for text queries of 33,554,429 bytes or more. Large commands
+  now send an empty packet only when the final payload fills a packet exactly (#175).
+- Apply a single `connect_timeout` to socket setup, the server greeting, TLS and login.
+  A stalled handshake now raises `OperationalError` during `connect()` or pool creation.
+  Session initialization and subsequent queries still use `read_timeout` (#176).
 - Fix `OverflowError: value too large to convert to int` (and silent `-1` wraparound for
   non-`VAR_STRING` `uint32` lengths > `INT_MAX`) in `FieldDescriptorPacket.get_column_length()`
   and `FieldDescriptorPacket.description()` by using 64-bit `long long` instead of 32-bit `int`
